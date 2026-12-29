@@ -4,10 +4,39 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 from ama_update_config import UPDATE_REPOSITORY, APP_VERSION
 
 def run(*cmd):
     subprocess.run(cmd, check=True, timeout=900)
+
+def test_update_lock(setup, installed):
+    """Simula o executável ocupado durante uma atualização ao fechar."""
+    log = Path("dist/ama-lock.log").resolve()
+    log.unlink(missing_ok=True)
+    cmd = [setup.resolve(), "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART",
+           "/SP-", "/AMAUPDATE=2", "/NOFORCECLOSEAPPLICATIONS",
+           "/NORESTARTAPPLICATIONS", f"/LOG={log}"]
+    def logged(marker):
+        try:
+            return marker in log.read_bytes().replace(bytes([0]), b"")
+        except OSError:
+            return False
+
+    with installed.open("rb") as lock, subprocess.Popen(cmd) as proc:
+        try:
+            deadline = time.monotonic() + 45
+            while not logged(b"AMA_WAIT_BEGIN"):
+                if proc.poll() is not None or time.monotonic() >= deadline:
+                    raise RuntimeError("O instalador não registrou a espera pelo EXE ocupado.")
+                time.sleep(.2)
+            time.sleep(1)
+            if proc.poll() is not None or logged(b"AMA_WAIT_END"):
+                raise RuntimeError("O instalador avançou com o EXE bloqueado.")
+        finally:
+            lock.close()
+        if proc.wait(timeout=300) or not logged(b"AMA_WAIT_END"):
+            raise RuntimeError("A atualização não terminou após a liberação do EXE.")
 
 if __name__ == "__main__":
     if os.environ.get("GITHUB_ACTIONS") != "true" or not UPDATE_REPOSITORY:
@@ -25,6 +54,7 @@ if __name__ == "__main__":
     run(py, "verify_pe.py", Path("dist")/exe, setup)
     run(setup.resolve(), "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-")
     installed = Path(os.environ["LOCALAPPDATA"])/"Programs"/"Albion Market Analyzer"/exe
+    test_update_lock(setup, installed)
     report = Path("dist/verificacao.json").resolve()
     run(installed, "--verificar-bibliotecas", report)
     data = json.loads(report.read_text(encoding="utf8"))

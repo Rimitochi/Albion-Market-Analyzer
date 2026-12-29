@@ -22,7 +22,7 @@ Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
 DisableWelcomePage=no
-CloseApplications=yes
+CloseApplications=no
 RestartApplications=no
 [Languages]
 Name: "brazilianportuguese"; MessagesFile: "compiler:Languages\BrazilianPortuguese.isl"
@@ -45,4 +45,45 @@ Filename: "{app}\{#AppExe}"; Flags: nowait runasoriginaluser; Check: IsAMAUpdate
 function IsAMAUpdate: Boolean;
 begin
   Result := ExpandConstant('{param:AMAUPDATE|0}') = '1';
+end;
+
+// Também atende clientes antigos, que iniciam o Setup antes de sair.
+// $12 = fmOpenReadWrite or fmShareExclusive. Nunca cria nem trunca o EXE.
+function AMAFileReady(const Target: String): Boolean;
+var
+  Probe: TFileStream;
+begin
+  Result := True;
+  if not FileExists(Target) then Exit;
+  try
+    Probe := TFileStream.Create(Target, $12);
+    Probe.Free;
+  except
+    Result := False;
+  end;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Target: String;
+  Attempt: Integer;
+begin
+  Result := '';
+  Target := ExpandConstant('{app}\{#AppExe}');
+  if AMAFileReady(Target) then Exit;
+  Log('AMA_WAIT_BEGIN ' + Target);
+  for Attempt := 1 to 240 do
+  begin
+    Sleep(250);
+    if AMAFileReady(Target) then
+    begin
+      Log('AMA_WAIT_END');
+      Exit;
+    end;
+  end;
+  Log('AMA_WAIT_TIMEOUT');
+  Result := 'O Windows ainda bloqueia o Albion Market Analyzer após 60 segundos. ' +
+    'Feche todas as janelas do AMA e confira o Gerenciador de Tarefas. ' +
+    'Se o problema continuar, reinicie o Windows e execute o instalador antes de abrir o AMA. ' +
+    'Verifique também a permissão de escrita em ' + Target;
 end;
