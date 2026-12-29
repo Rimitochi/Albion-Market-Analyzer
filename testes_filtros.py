@@ -39,7 +39,7 @@ class Mercado(unittest.TestCase):
         self.f = a.sheet
 
     def test_todas_as_colunas(self):
-        self.assertEqual(len(self.app.all_cols),30)
+        self.assertEqual(len(self.app.all_cols),36)
         data = [sample(1), sample(2)]
         for key, _, _ in self.app.all_cols:
             with self.subTest(key=key):
@@ -73,7 +73,7 @@ class Mercado(unittest.TestCase):
         a.running=False
         for k in ("table","render_page","sheet_status","clear_sheet_button","status"):
             setattr(a,k,Mock())
-        for k,v in dict(search="",kind="Todas",cat="Todas",result_filter="Todos",sort="Lucro lote",
+        for k,v in dict(top_only=False,unique_routes=False,search="",kind="Todas",cat="Todas",result_filter="Todos",sort="Lucro lote",
                         enchant_filter="Todos",depth_filter="Todas",quality_filter="Todas").items():
             setattr(a,k,Mock(get=Mock(return_value=v)))
         a.refresh()

@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from tkinter import ttk
 
 EMPTY = "(Vazios)"
-NUMERIC = set("kg load profitkg qty capital cost price raw_quote reference profit total roi focus spf volume delta".split())
+NUMERIC = set("safe trend turnover active_days kg load profitkg qty capital cost price raw_quote reference profit total roi focus spf volume delta".split())
 AGES = {"age", "raw_age", "Idade anúncio", "Idade compra"}
 
 

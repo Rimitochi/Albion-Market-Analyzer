@@ -23,6 +23,7 @@ except ImportError:
     Image = ImageTk = None
 import requests
 import historico as hist
+import demanda as dm
 from painel_historico import History, totals, fmt
 from ama_update_config import APP_VERSION
 from ama_update_ui import UpdatePanel
@@ -35,7 +36,7 @@ CITIES = ['Bridgewatch','Caerleon','Fort Sterling','Lymhurst','Martlock','Thetfo
 ROYAL = CITIES[:6]
 PRODUCTION_CITIES = CITIES[:7]
 REF = {'CLOTH':'Lymhurst','LEATHER':'Martlock','METALBAR':'Thetford','PLANKS':'Fort Sterling','STONEBLOCK':'Bridgewatch'}
-DEFAULT = dict(carga_kg=0,servidor='west',premium=True,capital=5000000,foco_disponivel=10000,eficiencia_foco=0,taxa_nutricao_estacao=400,idade_max_horas=24,idade_max_ofertas_horas=6,vendas_min_dia=5,participacao=15,dias=3,lote_max=1000,lote_estimado_max=100,auto_orderbook_items=100,imposto_premium=4,imposto_sem_premium=8,taxa_ordem=2.5,transporte_un=0,cidades_compra=ROYAL+['Brecilien'],cidades_venda=CITIES,cidades_producao=PRODUCTION_CITIES,bonus_diario={},bonus_craft={},usar_foco=True,exigir_volume=False,mostrar_prejuizo=True,multi_api=True)
+DEFAULT = dict(roi_minimo=5,lucro_minimo=1000,margem_seguranca=3,estacoes={},carga_kg=0,servidor='west',premium=True,capital=5000000,foco_disponivel=10000,eficiencia_foco=0,taxa_nutricao_estacao=400,idade_max_horas=24,idade_max_ofertas_horas=6,vendas_min_dia=5,participacao=15,dias=3,lote_max=1000,lote_estimado_max=100,auto_orderbook_items=100,imposto_premium=4,imposto_sem_premium=8,taxa_ordem=2.5,transporte_un=0,cidades_compra=ROYAL+['Brecilien'],cidades_venda=CITIES,cidades_producao=PRODUCTION_CITIES,bonus_diario={},bonus_craft={},usar_foco=True,exigir_volume=False,mostrar_prejuizo=True,multi_api=True)
 QUALITY_LABELS={1:'Normal',2:'Boa',3:'Excepcional',4:'Excelente',5:'Obra-prima'}
 OLD_DEFAULTS={'idade_max_horas':6,'vendas_min_dia':15,'participacao':10,'lote_estimado_max':25,'auto_orderbook_items':30,'exigir_volume':True}
 def setting_number(key, value, previous, label=None):
@@ -337,7 +338,15 @@ def _catalog():
     elif isinstance(root,dict):
         for key, val in root.items():
             entries.extend(aslist(val))
-    recipes={}; skipped=0; known={};weights={}
+    recipes={}; skipped=0; known={};weights={};values={}
+    # Valores de nutrição são derivados dos materiais quando não existem no produto.
+    for entry in entries:
+        if not isinstance(entry,dict) or not entry.get('@uniquename'):continue
+        try:
+            code=market_id(entry['@uniquename'],entry.get('@enchantmentlevel'))
+            v=positive_number(entry.get('@itemvalue'))
+            if v:values[code]=v
+        except (ValueError,TypeError):continue
     for e in entries:
         if not isinstance(e,dict):continue
         base=e.get('@uniquename','')
@@ -365,20 +374,38 @@ def _catalog():
                         k=market_id(m['@uniquename'],m.get('@enchantmentlevel'));n=float(m['@count'])
                         if n<=0 or not math.isfinite(n):raise ValueError('quantidade inválida')
                         nonreturn=any(x in k for x in ('_ARTEFACT','_ARTIFACT','_RUNE','_SOUL','_RELIC','_HEART','_TOKEN')) or str(m.get('@returnable','true')).lower()=='false' or str(m.get('@maxreturnamount',''))=='0'
-                        target=fixed if nonreturn else mats;target[k]=target.get(k,0)+n
+                        cap=0 if nonreturn else float(m.get('@maxreturnamount',n))
+                        if not math.isfinite(cap) or cap<0:raise ValueError('Retorno inválido')
+                        if cap>0:mats[k]=mats.get(k,0)+min(n,cap)
+                        if cap<n:fixed[k]=fixed.get(k,0)+n-cap
                     if not mats and not fixed:continue
-                    # Não inventa custos de receitas de encantamento; quando o valor é
-                    # herdado do item base, sinaliza a estimativa na janela de detalhes.
+                    # Resolva valores ausentes só depois de ler todos os materiais.
                     out=float(r.get('@amountcrafted',r.get('@amount',1)))
-                    raw_value=node.get('@itemvalue',e.get('@itemvalue'))
-                    value=float(raw_value); focus=float(r['@craftingfocus'])
+                    value=positive_number(node.get('@itemvalue'))
+                    focus=float(r['@craftingfocus'])
                     silver=float(r.get('@silver',0))
-                    if out<=0 or not out.is_integer() or value<=0 or focus<0 or silver<0 or not all(map(math.isfinite,(out,value,focus,silver))):raise ValueError('metadados inválidos')
+                    if out<=0 or not out.is_integer() or focus<0 or silver<0 or not all(map(math.isfinite,(out,value,focus,silver))):raise ValueError('metadados inválidos')
                     if r.get('currency') or r.get('playerfactionstanding'):raise ValueError('receita especial não modelada')
                     rs=recipes.setdefault(uid,[])
-                    recipe=dict(id=uid,recipe=len(rs)+1,cat=cat,ref=bool(refine_type(uid)),mats=mats,fixed=fixed,out=out,value=value,focus=focus,silver=silver,estimated_value=node is not e and '@itemvalue' not in node)
+                    recipe=dict(id=uid,recipe=len(rs)+1,cat=cat,ref=bool(refine_type(uid)),mats=mats,fixed=fixed,out=out,value=value,focus=focus,silver=silver,estimated_value=not value)
                     if not any(all(old.get(k)==recipe[k] for k in ('mats','fixed','out','value','focus','silver')) for old in rs):rs.append(recipe)
                 except (ValueError,TypeError,KeyError,AttributeError):skipped+=1
+    pending=[r for variants in recipes.values() for r in variants if not r['value']]
+    for _ in range(10):
+        unresolved=[]
+        for r in pending:
+            parts=[*r['mats'].items(),*r['fixed'].items()]
+            if not all(u in values for u,n in parts):
+                unresolved.append(r)
+                continue
+            r['value']=sum(values[u]*n for u,n in parts)/r['out']
+            values.setdefault(r['id'],r['value'])
+        if len(unresolved)==len(pending):break
+        pending=unresolved
+    for uid in list(recipes):
+        skipped+=sum(not r['value'] for r in recipes[uid])
+        recipes[uid]=[r for r in recipes[uid] if r['value']]
+        if not recipes[uid]:del recipes[uid]
     if NAMES.exists():
         try:
             names_data=load(NAMES,[])
@@ -1780,6 +1807,7 @@ def market_from_payload(cfg,ids,data,warnings):
             ts=quote_timestamp(pt.get('timestamp'))
             if ts is None:continue
             day=int(ts//86400);rank=(ts,positive_number(pt.get('item_count')),positive_number(pt.get('avg_price')))
+            if not rank[1] or not rank[2]:continue
             if day not in bucket or rank>bucket[day][0]:bucket[day]=(rank,{**pt,'_source':e.get('_source','AODP')})
     for key,bucket in hist_groups.items():
         e={'data':[v[1] for v in bucket.values()]}
@@ -1787,10 +1815,11 @@ def market_from_payload(cfg,ids,data,warnings):
         if observed:
             last=max(observed,key=lambda p:quote_timestamp(p['timestamp']))
             keep_quote(key,'history',positive_number(last['avg_price']),last['timestamp'],last.get('_source','AODP'))
-        pts=sorted((p for p in e.get('data',[]) if recent(p.get('timestamp'),7*24+1)),key=lambda p:quote_timestamp(p.get('timestamp')))[-7:]
-        vols[key]=sum(positive_number(p.get('item_count')) for p in pts)/7 if pts else None
-        values=[positive_number(p.get('avg_price')) for p in pts if positive_number(p.get('item_count')) and positive_number(p.get('avg_price'))]
-        if values:history[key]=median(values)
+        flow=dm.profile(bucket)
+        if flow:
+            prices.setdefault(key,{})['flow']=flow
+            vols[key]=flow['avg']
+            history[key]=flow['median']
     archived=archive_quotes(cfg,ids,quotes,sources,archived_sources)
     # Preserva preços antigos para exibição, nunca para cálculo de lucro ou estoque.
     for (uid,city,field),(value,stamp) in {**quotes,**archived}.items():
@@ -1842,6 +1871,7 @@ def attach_quality_prices(cfg,prices,ids,history_rows=None):
         try:q=int(e['quality']);k=e['item_id'],e['location']
         except (KeyError,ValueError,TypeError):continue
         if q not in byq or k[0] not in ids or k[1] not in allowed:continue
+        if e.get('_display_only'):continue
         bucket=groups.setdefault((q,k),{})
         for pt in e.get('data',[]):
             if not isinstance(pt,dict):continue
@@ -1856,8 +1886,11 @@ def attach_quality_prices(cfg,prices,ids,history_rows=None):
         obs=dict(price=positive_number(last['avg_price']),stamp=last['timestamp'],source='AODP — histórico');display=entry.setdefault('display_quotes',{})
         if (quote_timestamp(obs['stamp']) or 0)>=(quote_timestamp(display.get('history',{}).get('stamp')) or 0):display['history']=obs
         saved_history.append((cfg['servidor'],k[0],k[1],q,'history',obs['price'],obs['stamp'],quote_timestamp(obs['stamp']),obs['source']))
-        pts=[pt for rank,pt in bucket.values() if recent(pt['timestamp'],7*24+1)]
-        if pts:entry['volume']=sum(positive_number(pt['item_count']) for pt in pts)/7;refs_history[q,k]=median(positive_number(pt['avg_price']) for pt in pts)
+        flow=dm.profile(bucket)
+        if flow:
+            entry['flow']=flow
+            entry['volume']=flow['avg']
+            refs_history[q,k]=flow['median']
     if saved_history:
         with _CACHE_LOCK,db_session() as db:
             hist.prices(db,((a,b,c,q,k,p,t,z) for a,b,c,q,k,p,stamp,t,z in saved_history))
@@ -2065,9 +2098,33 @@ def catalog():return catalog_cached(tuple((p.stat().st_mtime_ns,p.stat().st_size
 def names_cached(signature):return _load_names()
 def load_names():return names_cached((NAMES.stat().st_mtime_ns,NAMES.stat().st_size) if NAMES.exists() else None)
 
+def pack_snapshot(payload):
+    """Mesmo JSON dos bancos anteriores, com memória temporária limitada por bloco."""
+    compressor=zlib.compressobj(3)
+    chunks=[]
+    def send(block):
+        part=compressor.compress(block)
+        if part:chunks.append(part)
+    def encode(value):
+        return json.dumps(value,ensure_ascii=False,separators=(',',':')).encode('utf-8')
+    send(b'{')
+    for index,(key,value) in enumerate(payload.items()):
+        if index:send(b',')
+        send(encode(key)+b':')
+        if isinstance(value,list):
+            send(b'[')
+            for pos in range(0,len(value),256):
+                if pos:send(b',')
+                send(encode(value[pos:pos+256])[1:-1])
+            send(b']')
+        else:send(encode(value))
+    send(b'}')
+    chunks.append(compressor.flush())
+    return b''.join(chunks)
+
 def snapshot_write(rows,previous,n,skipped,warnings,names,prices,cfg,volumes=None):
     payload=dict(rows=rows,previous=previous,n=n,skipped=skipped,warnings=warnings,names=names,prices=[[k[0],k[1],v] for k,v in prices.items()],cfg=cfg,volumes=[[u,c,v] for (u,c),v in volumes.items()] if volumes is not None else None,stamp=datetime.now(timezone.utc).isoformat())
-    blob=packed(payload)
+    blob=pack_snapshot(payload)
     with _CACHE_LOCK,db_session() as db:db.execute('INSERT OR REPLACE INTO snapshots VALUES (?,?)',('full_v517',blob))
 
 def snapshot_read():
@@ -2094,7 +2151,8 @@ def quote_risks(cfg,p,field,vol,input_quotes,prices):
     entries=[(p,field)]+[(prices.get((u,v['city']),{}),'sell_price_min') for u,v in input_quotes.items()]
     notes=[]
     if any(not recent(e.get(f+'_date'),6) for e,f in entries):notes.append('Cotação acima de 6h')
-    if any(e.get(f+'_state')=='Preço suspeito' for e,f in entries):notes.append('Divergência com histórico — confira no jogo')
+    if any(e.get(f+'_state')=='Preço suspeito' or (e.get('reference') and e.get(f) and
+            ((f=='sell_price_min' and e[f]<.65*e['reference']) or e[f]>1.5*e['reference'])) for e,f in entries):notes.append('Divergência com histórico — confira no jogo')
     if any(not e.get('reference') for e,f in entries):notes.append('Sem referência histórica para uma ou mais cotações')
     if vol is None:notes.append('Volume desconhecido')
     elif vol<cfg['vendas_min_dia']:notes.append('Volume baixo')
@@ -2154,7 +2212,7 @@ def analyze_normal(cfg,recipes,prices,volumes,progress=lambda s:None,targets=Non
         if uid in trail or len(trail)>8:return None
         candidates=[]
         for r in recipes.get(uid,[]):
-            if not r['ref']:continue
+            if not r.get('ref'):continue
             for city in cfg['cidades_producao']:
                 actual_focus=focus and r['focus']>0 and bool(r['mats'])
                 result=production(r,city,actual_focus,'mixed',focus,trail+(uid,))
@@ -2175,18 +2233,22 @@ def analyze_normal(cfg,recipes,prices,volumes,progress=lambda s:None,targets=Non
                     a,b=plan.get(leaf,(0.,0.));plan[leaf]=(a+n*gq,b+effective*nq)
                 net_fee+=effective*p[8];gross_fee+=n*p[9]
                 lines.append(f'{n:g}x {uid} (consumo médio {effective:.2f}) — {p[3]}')
-        fee=r['value']*.1125*cfg['taxa_nutricao_estacao']/100+r.get('silver',0)
+        fee,rate=dm.station(cfg,r,city)
         net=(net+fee)/r['out']+cfg['transporte_un']; gross=(gross+fee)/r['out']+cfg['transporte_un']
-        return net,gross,f/r['out'],f"Produzir {r['id']} em {city} | RRR {ret:.1%} | receita {r['recipe']} | taxa {fee:.0f}\n"+('Atenção: valor da estação estimado pelo item base. Confira a taxa no jogo.\n' if r.get('estimated_value') else '')+'\n'.join(lines),True if r['ref'] else used,tuple(sorted(buycities)),tuple(sorted(subcities|{city})),{k:(g/r['out'],n/r['out']) for k,(g,n) in plan.items()},(net_fee+fee)/r['out']+cfg['transporte_un'],(gross_fee+fee)/r['out']+cfg['transporte_un']
+        return net,gross,f/r['out'],f"Produzir {r['id']} em {city} | RRR {ret:.1%} | receita {r['recipe']} | estação {rate:g}/100 nutrição | taxas {fee:.2f} por receita de {r['out']:g} un.\n"+('Valor do item calculado pelos ingredientes. Confira a tarifa da estação.\n' if r.get('estimated_value') else '')+'\n'.join(lines),True if r['ref'] else used,tuple(sorted(buycities)),tuple(sorted(subcities|{city})),{k:(g/r['out'],n/r['out']) for k,(g,n) in plan.items()},(net_fee+fee)/r['out']+cfg['transporte_un'],(gross_fee+fee)/r['out']+cfg['transporte_un']
     results=[]; rejected=set(); tax=(cfg['imposto_premium'] if cfg['premium'] else cfg['imposto_sem_premium'])/100
     def emit(uid,cat,op,city,focus,upfocus,result,out=1,recipe=0,destinations=None,source='buy'):
         cost,gross,f,details,_,buycities,prodcities,plan,net_fee,gross_fee=result
         if gross<=0:return
         route=None;input_quotes=None;input_oldest=None
+        details_by_ref={}
+        cap=exploration_cap(cfg,uid,cat)
         for dest in (cfg['cidades_venda'] if destinations is None else destinations):
             if dest=='Black Market' and cat in ('food','potions'):continue
             p=prices.get((uid,dest),{}); vol=volumes.get((uid,dest))
-            low_volume=cfg['exigir_volume'] and (vol is None or vol<cfg['vendas_min_dia'])
+            flow=p.get('flow')
+            adjusted=flow['rate'] if flow else vol
+            low_volume=cfg['exigir_volume'] and (not adjusted or adjusted<cfg['vendas_min_dia'])
             base_limit=hist.capacity(cfg,uid) if op=='Revenda' else cfg['lote_max']
             if f>0:base_limit=min(base_limit,math.floor(cfg['foco_disponivel']/f))
             for method,field,extra in [('Ordem','sell_price_min',cfg['taxa_ordem']/100),('Direta','buy_price_max',0)]:
@@ -2200,27 +2262,37 @@ def analyze_normal(cfg,recipes,prices,volumes,progress=lambda s:None,targets=Non
                 limit=min(base_limit,math.floor(cfg['capital']/capital_unit))
                 # Anúncio usa liquidez conhecida; venda direta sem exigência usa limites de capital e lote.
                 # A quantidade só é observada depois de validar as ofertas.
-                if method=='Ordem':
-                    if low_volume:limit=0
-                    elif vol is not None:limit=min(limit,max(0 if cfg['exigir_volume'] else out,math.floor(vol*cfg['participacao']/100*cfg['dias'])))
+                bucket=(dest,method,out)
+                if bucket not in liquidity:
+                    liquidity[bucket]=dm.allowed_units(cfg,flow,vol,out,direct=method=='Direta')
+                liquid=liquidity[bucket]
+                if method=='Ordem':limit=min(limit,liquid)
                 full_limit=math.floor(limit/out)*out
-                estimate_limit=full_limit
-                if method=='Direta':
-                    if low_volume:estimate_limit=0
-                    elif cfg['exigir_volume'] and vol is not None:estimate_limit=min(estimate_limit,math.floor(vol*cfg['participacao']/100*cfg['dias']))
-                limit=math.floor(min(estimate_limit,exploration_cap(cfg,uid,cat))/out)*out
+                estimate_limit=math.floor(min(full_limit,liquid)/out)*out
+                limit=math.floor(min(estimate_limit,cap)/out)*out
                 status='Sem liquidez' if low_volume and limit<=0 else 'Lote inviável' if limit<=0 else 'Lucro' if profit>0 else 'Prejuízo'
                 if route is None:
                     route=hashlib.sha256(json.dumps([source,buycities,prodcities,sorted(plan.items())],sort_keys=True).encode()).hexdigest()[:20]
                     input_quotes={leaf:{'city':city if op=='Revenda' else buy[leaf][1], 'stamp':prices.get((leaf,city if op=='Revenda' else buy[leaf][1]),{}).get('sell_price_min_date')} for leaf in plan if op=='Revenda' or leaf in buy}
+                    inputs=tuple((u,v["city"]) for u,v in input_quotes.items())
                     dated=[(quote_timestamp(x['stamp']),x['stamp']) for x in input_quotes.values() if quote_timestamp(x['stamp']) is not None]
                     input_oldest=min(dated,key=lambda x:x[0]) if dated else None
                 key=f'{uid}|{recipe}|{op}|{city}|{dest}|{method}|{focus}|{upfocus}|{route}'
                 sale_stamp=p.get(field+'_date');sale_ts=quote_timestamp(sale_stamp)
                 oldest=input_oldest[1] if input_oldest and (sale_ts is None or input_oldest[0]<sale_ts) else sale_stamp
-                risk_notes=quote_risks(cfg,p,field,vol,input_quotes,prices)
-                results.append(dict(key=key,uid=uid,cat=cat,op=op,city=city,dest=dest,method=method,qty=limit,cost=cost,gross=gross,capital=capital_unit*limit,profit=profit,total=profit*limit,roi=profit/capital_unit*100,focus=f*limit,spf=profit/f if f else None,volume=vol,price=price,reference=p.get('reference'),validation='Cotações reais; estoque não verificado. '+('; '.join(risk_notes) or 'Sem alertas de cotação.'),risk_notes=risk_notes,depth='Estimado',plan=plan,net_fee=net_fee,gross_fee=gross_fee,focus_unit=f,output=out,full_limit=full_limit,estimate_limit=estimate_limit,observed_price=observed_price,recipe_id=recipe,source=source,detail=details+'\nReferência: '+p.get('reference_source','')+f" — {money(p.get('reference'))} prata/un. Histórico não altera a cotação; extremos são excluídos. Estoque não confirmado.",stamp=oldest,sale_stamp=p.get(field+'_date'),input_quotes=input_quotes,days=limit/(vol*cfg['participacao']/100) if method=='Ordem' and vol and cfg['participacao'] else None,buycities=buycities,prodcities=prodcities,final_focus=focus,upfocus=upfocus,status=status))
+                risk_key=(dest,field,inputs)
+                if risk_key not in risk_cache:
+                    risk_notes=quote_risks(cfg,p,field,vol,input_quotes,prices)
+                    validation='Cotações reais; estoque não verificado. '+('; '.join(risk_notes) or 'Sem alertas de cotação.')
+                    risk_cache[risk_key]=(risk_notes,validation)
+                risk_notes,validation=risk_cache[risk_key]
+                ref_key=(p.get('reference_source',''),p.get('reference'))
+                if ref_key not in details_by_ref:
+                    details_by_ref[ref_key]=details+'\nReferência: '+p.get('reference_source','')+f" — {money(p.get('reference'))} prata/un. Histórico não altera a cotação; extremos são excluídos. Estoque não confirmado."
+                results.append(dict(key=key,uid=uid,cat=cat,op=op,city=city,dest=dest,method=method,qty=limit,cost=cost,gross=gross,capital=capital_unit*limit,profit=profit,total=profit*limit,roi=profit/capital_unit*100,focus=f*limit,spf=profit/f if f else None,volume=vol,price=price,reference=p.get('reference'),validation=validation,risk_notes=risk_notes,depth='Estimado',plan=plan,net_fee=net_fee,gross_fee=gross_fee,focus_unit=f,output=out,full_limit=full_limit,estimate_limit=estimate_limit,observed_price=observed_price,recipe_id=recipe,source=source,detail=details_by_ref[ref_key],stamp=oldest,sale_stamp=p.get(field+'_date'),input_quotes=input_quotes,days=limit/(vol*cfg['participacao']/100) if method=='Ordem' and vol and cfg['participacao'] else None,buycities=buycities,prodcities=prodcities,final_focus=focus,upfocus=upfocus,status=status))
     for i,uid in enumerate(targets if targets is not None else recipes):
+        risk_cache={}
+        liquidity={}
         rs=recipes[uid]
         if i%100==0:progress(f'Calculando {i}/{len(targets) if targets is not None else len(recipes)} produtos...')
         initial=len(results)
@@ -2287,6 +2359,13 @@ def analyze_normal(cfg,recipes,prices,volumes,progress=lambda s:None,targets=Non
             results.append(dict(key=f'{uid}|preco-excluido',uid=uid,cat=rs[0]['cat'],op='Cotação',city='',dest='',method='',qty=0,cost=None,gross=None,capital=None,profit=None,total=None,roi=None,focus=None,spf=None,volume=None,price=None,reference=None,validation='Preço excluído do cálculo',risk_notes=notes,depth='Informativo',detail='Cotações extremas não participam de lucros ou ranking. Consulte Preços por cidade para ver os registros originais.\n'+'\n'.join(notes),stamp=None,days=None,buycities=(),prodcities=(),final_focus=False,upfocus=False,status='Preço excluído'))
         if len(results)==initial:
             results.append(dict(key=f'{uid}|sem-dados',uid=uid,cat=rs[0]['cat'],op='Sem dados',city='',dest='',method='',qty=0,cost=None,gross=None,capital=None,profit=None,total=None,roi=None,focus=None,spf=None,volume=None,price=None,detail=('Recurso bruto: transmutação não é calculada nesta versão. Sem dados para revenda.' if raw_resource_type(uid) else 'Sem receita calculável ou preços recentes para revenda.' if all(r.get('market_only') for r in rs) else 'Não há combinação de cotações datadas dentro do limite para materiais e venda. Isso não significa prejuízo.'),stamp=None,days=None,buycities=(),prodcities=(),final_focus=False,upfocus=False,status='Sem dados'))
+    now=time.time()
+    for r in results:
+        entry=prices.get((r['uid'],r.get('dest')),{})
+        r['flow']=entry.get('flow')
+        if r['flow']:r['volume']=r['flow']['avg']
+        r['price_time']=quote_timestamp(r.get('stamp'))
+        dm.assess(r,cfg,now)
     return results
 
 class OrderBooks(dict):
@@ -2441,9 +2520,9 @@ def verify_depth(cfg,row,books,prices,requested,exact=False):
     maximum=min(requested,hist.capacity(cfg,uid) if row['op']=='Revenda' else cfg['lote_max'])
     if focus>0:maximum=min(maximum,math.floor(cfg['foco_disponivel']/focus))
     vol=row['volume']
-    if row['method']=='Ordem' and cfg['exigir_volume'] and (vol is None or vol<cfg['vendas_min_dia']):maximum=0
-    if row['method']=='Ordem' and vol is not None:maximum=min(maximum,max(0 if cfg['exigir_volume'] else out,math.floor(vol*cfg['participacao']/100*cfg['dias'])))
-    if row['method']=='Ordem' and vol is None and not cfg['exigir_volume']:maximum=min(maximum,exploration_cap(cfg,uid,row['cat']))
+    if row['method']=='Ordem':
+        maximum=min(maximum,dm.allowed_units(cfg,row.get('flow'),vol,out,row['method']=='Direta'))
+
     # Curvas de custo/receita acumuladas: O(log n) por consulta, sem reordenar faixas.
     class Curve:
         def __init__(self,levels,reverse=False):
@@ -2518,10 +2597,17 @@ def verify_depth(cfg,row,books,prices,requested,exact=False):
     best['requested']=requested;best['quantity_mode']='manual exato' if exact else 'máximo lucro do plano';best['spf']=best['total']/best['focus'] if best['focus'] else None
     stats=getattr(books,'stats',{})
     used_stamps=[]
+    level_risks=[]
     for item,_,_,_,parts,_ in best['purchases']:
+        for c,_,paid in parts:
+            ref=guard_prices.get((item,c),{}).get('reference')
+            if not ref:level_risks.append('Sem referência histórica para uma ou mais cotações')
+            elif paid<ref*.65 or paid>ref*1.5:level_risks.append('Divergência com histórico — confira no jogo')
         for c,_,p in parts:used_stamps.append(stats.get((item,c),{}).get('sell',{}).get('stamps',{}).get(p))
     sale_levels=best['sale_parts'] or [(dest,0,min(x[0] for x in asks))]
     for c,_,p in sale_levels:used_stamps.append(stats.get((uid,c),{}).get('buy' if row['method']=='Direta' else 'sell',{}).get('stamps',{}).get(p))
+    if any(not recent(v,6) for v in used_stamps):level_risks.append('Cotação acima de 6h')
+    best['level_risks']=list(dict.fromkeys(level_risks))
     used_stamps=[v for v in used_stamps if v]
     best['offer_stamp']=min(used_stamps,key=lambda v:quote_timestamp(v) if quote_timestamp(v) is not None else math.inf) if used_stamps else None
     best['partial_local']=any(stats.get((item,c),{}).get('sell',{}).get('source')=='Captura AMA parcial' for item,_,_,_,parts,_ in best['purchases'] for c,_,_ in parts) or any(stats.get((uid,c),{}).get('buy' if row['method']=='Direta' else 'sell',{}).get('source')=='Captura AMA parcial' for c,_,_ in sale_levels)
@@ -2530,11 +2616,13 @@ def verify_depth(cfg,row,books,prices,requested,exact=False):
 
 def apply_depth_result(row, data, source='automática'):
     row.update({k:data[k] for k in ('qty','capital','cost','price','profit','total','focus','roi','spf','buycities','days')})
+    row['risk_notes']=list(dict.fromkeys([*row.get('risk_notes',()),*data.get('level_risks',())]))
     row['depth']=('Captura parcial' if row['method']=='Direta' else 'Compra parcial') if data.get('partial_local') else ('Livro observado' if row['method']=='Direta' else 'Compra observada')
     row['status']='Lucro' if row['profit']>0 else 'Prejuízo'
     row['validation']=row['depth']+' ('+source+')'+(' — captura local parcial, estoque não garantido' if data.get('partial_local') else '')+(' • '+'; '.join(row.get('risk_notes',[])) if row.get('risk_notes') else '')
     row['depth_report']=data
     row['stamp']=data.get('offer_stamp') or row.get('stamp')
+    row['price_time']=quote_timestamp(row.get('stamp'))
 
 
 def automatic_depth(cfg, rows, prices, progress=lambda s:None, fetch=None):
@@ -2542,25 +2630,27 @@ def automatic_depth(cfg, rows, prices, progress=lambda s:None, fetch=None):
     fetch=fetch or fetch_books
     max_items=int(cfg.get('auto_orderbook_items',30)); warnings=[]
     if max_items<=0:return warnings
-    # Prioriza potencial antes do teto exploratório; só margens positivas observadas.
-    candidates=sorted((r for r in rows if r.get('plan') and (r.get('profit') or 0)>0 and r.get('full_limit',0)>0),key=lambda r:(r.get('profit') or 0)*max(r.get('full_limit',0),1),reverse=True)
+    # Prioriza rota com saída e margem conservadora antes de validar a profundidade.
+    candidates=sorted((r for r in rows if r.get('plan') and (r.get('profit') or 0)>0 and r.get('full_limit',0)>0),key=dm.priority,reverse=True)
     selected={}; ids=set(); chosen=[]
     # Primeiro: melhor estratégia por produto; depois: melhor contraponto de foco.
     for r in candidates:
-        uid=(r['uid'],r.get('quality',1)); required=set(r['plan'])|{r['uid']}
+        uid=(r['uid'],r.get('quality',1))
         if uid in selected:continue
         if len(selected)>=max_items:break
+        required=set(r['plan'])|{r['uid']}
         if len(ids|required)>200:continue
         selected[uid]={bool(r['focus_unit'])}; chosen.append(r); ids.update(required)
     for r in candidates:
-        uid=(r['uid'],r.get('quality',1)); focused=bool(r['focus_unit']); required=set(r['plan'])|{r['uid']}
+        uid=(r['uid'],r.get('quality',1)); focused=bool(r['focus_unit'])
         if uid not in selected or focused in selected[uid]:continue
+        required=set(r['plan'])|{r['uid']}
         if len(ids|required)>200:continue
         selected[uid].add(focused);chosen.append(r);ids.update(required)
     if not chosen:return warnings
     # Com os mesmos IDs já selecionados, testa até 6 alternativas adicionais por produto.
     # Mantém o teto de requisições; não promete exaustão das rotas de produção.
-    chosen_keys={r['key'] for r in chosen}; counts={uid:sum((x['uid'],x.get('quality',1))==uid for x in chosen) for uid in selected}
+    chosen_keys={r['key'] for r in chosen}; counts={uid:len(focuses) for uid,focuses in selected.items()}
     for r in candidates:
         uid=(r['uid'],r.get('quality',1))
         if uid in selected and counts[uid]<8 and r['key'] not in chosen_keys and (set(r['plan'])|{r['uid']})<=ids:
@@ -2581,6 +2671,7 @@ def automatic_depth(cfg, rows, prices, progress=lambda s:None, fetch=None):
             apply_depth_result(r,data);done+=1
         except ValueError as ex:
             failed+=1;r['depth']='Não verificado';r['validation']='Estimativa mantida: '+str(ex)
+        dm.assess(r,cfg,time.time())
     if failed:warnings.append(f'Livro de ofertas: {done} estratégias recalculadas, {failed} sem profundidade suficiente ou lote viável. Estimativas mantidas e identificadas.')
     return warnings
 
@@ -2619,10 +2710,13 @@ SETTING_TIPS = {
  'capital':'Prata disponível para UMA oportunidade. Limita o lote pelo custo bruto de materiais, taxas da estação, logística e taxa de anúncio. Não distribui o saldo entre várias linhas.',
  'foco_disponivel':'Pontos de foco que você tem agora, não a regeneração diária. Limita o lote com foco, reservando também o foco de refino de todos os insumos brutos planejados. Cada linha é uma alternativa independente.',
  'eficiencia_foco':'Eficiência equivalente da Árvore do Destino. A cada 10.000 pontos o custo de foco cai pela metade. Não altera RRR. Aplicada globalmente nesta versão; 0 é o cenário base conservador.',
- 'taxa_nutricao_estacao':'Preço de uso da estação em prata por 100 de nutrição. Estimativa: valor do item × 0,1125 × taxa / 100, acrescida de prata da receita. Igual para todas as cidades nesta versão; confira no jogo.',
+ 'taxa_nutricao_estacao':'Tarifa padrão em prata por 100 de nutrição. Pode ser substituída por cidade e por etapa. Consumo calculado pelo valor do item e pela quantidade produzida.',
  'idade_max_horas':'Idade máxima da cotação de preço em horas, medida desde o horário UTC enviado pela API. 24 aceita preços de até 24 h; acima de 6 h gera alerta. Não é intervalo entre consultas; o cache não renova a idade. Cotações mais antigas continuam visíveis como informação, sem entrar nos cálculos de lucro.',
  'idade_max_ofertas_horas':'Idade máxima das faixas de compra/venda do Order Book. 6 aceita ofertas observadas há até 6 h. Quantidades podem já ter sido negociadas.',
- 'vendas_min_dia':'Média de unidades observadas por dia em 7 dias. Só bloqueia abaixo do limite se Exigir histórico e volume mínimo estiver ligado. Não equivale ao estoque atual.',
+ 'roi_minimo':'ROI mínimo no cenário conservador para receber a classificação Priorizar.',
+ 'lucro_minimo':'Prata mínima por lote no cenário conservador para receber a classificação Priorizar.',
+ 'margem_seguranca':'Simula queda percentual da receita líquida e aumento percentual dos custos. Não altera o lucro nominal.',
+ 'vendas_min_dia':'Ritmo conservador por dia nos últimos 7 dias UTC completos. Só bloqueia abaixo do limite se Exigir histórico e volume mínimo estiver ligado. Não equivale ao estoque atual.',
  'participacao':'Percentual estimado do volume diário que você consegue vender. Ex.: 10% de 200 vendas/dia = 20 unidades/dia. Limita anúncios e estimativas; venda direta verificada usa as ordens disponíveis.',
  'dias':'Horizonte para vender por anúncio. Lote de liquidez = vendas/dia × participação × dias. Não garante que sua ordem será executada nesse prazo.',
  'lote_max':'Limite absoluto de unidades do produto final por operação, tanto estimada quanto validada. Respeita múltiplos da quantidade produzida pela receita.',
@@ -2747,19 +2841,26 @@ class App(tk.Tk):
         self.category_assets.update({'group:'+g:v for g,v in GROUP_ICONS.items()})
         self.category_assets['all']='T4_BAG'
         for node,uid in self.category_assets.items():self.request_tree_icon(uid,node)
-        self.quality_filter=tk.StringVar(value='Todas');self.enchant_filter=tk.StringVar(value='Todos');self.search=tk.StringVar();self.kind=tk.StringVar(value='Todas');self.sort=tk.StringVar(value='Lucro lote');self.cat=tk.StringVar(value='Todas');self.group_filter=None;self.result_filter=tk.StringVar(value='Todos');self.depth_filter=tk.StringVar(value='Todas')
+        self.quality_filter=tk.StringVar(value='Todas');self.enchant_filter=tk.StringVar(value='Todos');self.search=tk.StringVar();self.kind=tk.StringVar(value='Todas');self.sort=tk.StringVar(value='Oportunidades');self.cat=tk.StringVar(value='Todas');self.group_filter=None;self.result_filter=tk.StringVar(value='Todos');self.depth_filter=tk.StringVar(value='Todas')
         self.category_tree.selection_set('all');self.category_tree.bind('<<TreeviewSelect>>',self.select_category)
         ttk.Label(self.page,text='Mercado e oportunidades',style='Title.TLabel').pack(anchor='w');self.status=tk.StringVar(value='V'+AMA_LABEL+': captura contínua; registros automáticos no SQLite.')
         ttk.Label(self.page,textvariable=self.status,wraplength=1100).pack(fill='x',pady=(3,8))
         bar=ttk.Frame(self.page);bar.pack(fill='x',pady=(0,8));self.btn=ttk.Button(bar,text='Atualizar mercado',style='Market.TButton',command=self.start);self.btn.pack(side='left')
         control=ttk.Frame(self.page);control.pack(fill='x',before=bar,pady=3);ttk.Label(control,text='Atualização completa').pack(side='left',padx=5);self.cancel_btn=ttk.Button(control,text='Cancelar',command=self.cancel_update,state='disabled');self.cancel_btn.pack(side='left',padx=5);self.progressbar=ttk.Progressbar(control,mode='indeterminate',length=125);self.progressbar.pack(side='left',padx=5);self.elapsed=tk.StringVar(value='');ttk.Label(control,textvariable=self.elapsed).pack(side='left',padx=5);self.freshness=tk.StringVar(value='Nenhuma análise carregada');ttk.Label(control,textvariable=self.freshness).pack(side='left',padx=8)
-        for label,var,values,width in [('Pesquisar',self.search,None,18),('Operação',self.kind,['Todas','Refino','Craft','Refinar + craft','Revenda','Cotação','Sem dados'],15),('Resultado',self.result_filter,['Todos','Lucro','Prejuízo','Sem margem','Inviável','Só cotação','Sem dados'],13),('Ordenar',self.sort,['Lucro lote','Lucro unitário','ROI','Prata/foco','Volume','Nome'],14)]:
+        for label,var,values,width in [('Pesquisar',self.search,None,18),('Operação',self.kind,['Todas','Refino','Craft','Refinar + craft','Revenda','Cotação','Sem dados'],15),('Resultado',self.result_filter,['Todos','Lucro','Prejuízo','Sem margem','Inviável','Só cotação','Sem dados'],13),('Ordenar',self.sort,['Oportunidades','Lucro conservador','Lucro lote','Lucro unitário','ROI','Prata/foco','Volume','Nome'],14)]:
             ttk.Label(bar,text=label).pack(side='left',padx=(9,3));w=ttk.Entry(bar,textvariable=var,width=width) if values is None else ttk.Combobox(bar,textvariable=var,values=values,state='readonly',width=width);w.pack(side='left');var.trace_add('write',lambda *a:self.schedule_refresh())
-        self.cols=[('uid','Item',315),('quality','Qualidade',100),('op','Operação',175),('buycities','Comprar',230),('prodcities','Produzir',230),('dest','Vender',150),('status','Resultado',115),('method','Venda',82),('depth','Base de cálculo',150),('risk','Atenção',150),('qty','Qtd.',75),('kg','Kg/un.',108),('load','Kg lote',118),('profitkg','Lucro/kg',140),('capital','Capital inicial',135),('cost','Custo/un',110),('price','Preço cálculo',115),('raw_quote','Cotação real',115),('raw_age','Idade cotação',110),('raw_source','Fonte cotação',155),('age','Idade cálculo',110),('reference','Ref. 7 dias',120),('profit','Lucro/un',115),('total','Lucro lote',130),('roi','ROI %',90),('focus','Foco total',110),('spf','Prata/foco',105),('volume','Vendas/dia',110),('delta','Variação/un',115),('cat','Categoria',170)]
+        self.cols=[('uid','Item',275),('demand','Saída',165),('volume','Vendas/dia',118),('rating','Avaliação',130),('safe','Lucro conservador',165),('quality','Qualidade',100),('op','Operação',175),('buycities','Comprar',230),('prodcities','Produzir',230),('dest','Vender',150),('status','Resultado',115),('method','Venda',82),('depth','Base de cálculo',150),('risk','Atenção',150),('qty','Qtd.',75),('kg','Kg/un.',108),('load','Kg lote',118),('profitkg','Lucro/kg',140),('capital','Capital inicial',135),('cost','Custo/un',110),('price','Preço cálculo',115),('raw_quote','Cotação real',115),('raw_age','Idade cotação',110),('raw_source','Fonte cotação',155),('age','Idade cálculo',110),('reference','Ref. 7 dias',120),('profit','Lucro/un',115),('total','Lucro lote',130),('roi','ROI %',90),('focus','Foco total',110),('spf','Prata/foco',105),('trend','Tendência %',125),('active_days','Dias com vendas',144),('turnover','Giro (dias)',122),('delta','Variação/un',115),('cat','Categoria',170)]
         self.sort.trace_add('write',self.reset_sheet_order)
         self.all_cols=tuple((k,label,max(w,tkfont.Font(family=UI_FONT,size=10,weight='bold').measure(label)+71)) for k,label,w in self.cols);self.hidden_columns=set(self.cfg.get('hidden_columns',[])) if isinstance(self.cfg.get('hidden_columns',[]),list) else set();self.hidden_columns.intersection_update(k for k,_,_ in self.all_cols);self.hidden_columns.discard('uid');self.cols=[c for c in self.all_cols if c[0] not in self.hidden_columns]
         self.headers={'uid':'Nome em português do Brasil, tier e encantamento. Ícone obtido do render oficial do Albion.','op':'Tipo de operação. Raio dourado: foco na etapa final; círculo cinza: sem foco na etapa final. As etapas anteriores podem usar foco.','buycities':'Mercados onde comprar os insumos ou o item para revenda. Podem ser várias cidades; duplo clique mostra cada material.','prodcities':'Cidades de produção, incluindo as etapas de refino. A cidade final aparece primeiro. Não é necessariamente a cidade de compra.','dest':'Cidade onde vender o produto final. Mercado Negro não é local de produção.','status':'Lucro, prejuízo, falta de liquidez, lote inviável, preço suspeito, sem referência ou ausência de preços.','method':'Ordem: anúncio calculado pelo preço observado, sem garantia de venda. Direta: venda a ofertas de compra observadas (ou estimada, sem estoque validado).','qty':'Unidades estimadas, limitadas por capital, foco, lote e liquidez. Zero significa que a estratégia não atende aos limites.','capital':'Capital bruto do lote: materiais antes do retorno, estação, logística e taxa de anúncio quando aplicável.','cost':'Custo médio líquido por unidade, incluindo retorno de recursos, estação e reserva logística.','price':'Preço bruto usado no cálculo, antes de taxas. Na triagem, usa cotação observada; na venda direta validada, média ponderada das ordens observadas.','reference':'Mediana dos preços médios diários de vendas dos últimos 7 dias (mesmo ID e qualidade), local ou de pelo menos dois outros mercados. Divergências moderadas são alertas; diferenças extremas (10x ou mais) são excluídas dos cálculos.','profit':'Receita líquida após taxas menos custo líquido por unidade. Negativo = prejuízo.','total':'Lucro unitário multiplicado pelo tamanho do lote recomendado.','roi':'Lucro dividido pelo capital bruto necessário, incluindo taxa de anúncio quando aplicável, em porcentagem.','focus':'Reserva estimada de foco para o lote, incluindo o refino do estoque inicial de insumos. Pode sobrar foco quando houver reaproveitamento.','spf':'Lucro por ponto de foco usado. Não é o ganho incremental causado pelo foco.','volume':'Média diária observada na API comunitária. Pode ser incompleta.','delta':'Diferença no lucro unitário em relação à última análise comparável.','cat':'Família de produção usada no filtro e no bônus diário.'}
         self.headers.update(kg='Peso por unidade do catálogo. — indica peso desconhecido.',load='Peso do lote. A carga livre em Configurações limita a quantidade de revenda.',profitkg='Lucro unitário dividido pelo peso em kg. Ordene para comparar itens por capacidade de transporte.')
+        self.headers.update(demand='Alta a partir de 100 e muito alta a partir de 1.000 un./dia no ritmo conservador com vendas em 5 de 7 dias. Média a partir de 10 un./dia. Duplo clique abre o gráfico.',
+            volume='Unidades vendidas observadas nos últimos 7 dias UTC completos, divididas por 7. A cobertura da comunidade pode ser parcial.',
+            rating='Priorizar exige margem conservadora, volume, referências e ofertas verificadas. Confira o cálculo em Saída.',
+            safe='Simulação de queda na receita e aumento nos custos. Anúncios e vendas sem livro completo usam no máximo a referência disponível.',
+            trend='Média dos últimos 3 dias completos em relação aos 4 anteriores. Requer vendas registradas em pelo menos 2 e 3 dias respectivamente.',
+            active_days='Dias com vendas observadas em 7 dias completos. Ausência de dados não comprova ausência de vendas.',
+            turnover='Lote dividido pelo ritmo conservador e pela sua participação. Para venda direta, o estoque do livro prevalece.')
         self.headers['depth']='Estimado: cálculo com cotações reais, sem estoque conhecido. Atualizar mercado valida automaticamente as melhores alternativas. Livro observado: compra e venda direta recalculadas; Compra observada: venda por anúncio estimada. Não verificado: consulta falhou ou lote não confirmado.'
         self.headers['price']='Preço usado na estimativa ou último preço observado (linha Cotação). Preços antigos e históricos são informativos e não entram no cálculo de lucro. Na venda direta validada, é a média ponderada das ofertas.'
         self.headers['raw_quote']='Última cotação real conhecida do mesmo item, cidade, qualidade e lado da operação. Não é limitada pela referência histórica nem pela média do lote. Clique para conferir a fonte e data.'
@@ -2767,7 +2868,7 @@ class App(tk.Tk):
         self.headers['raw_age']='Idade da cotação real exibida ao lado, calculada pela data original UTC. Não é o horário da última atualização do programa.'
         self.headers['age']='Tempo desde a cotação mais antiga de compra ou venda usada na estimativa, ou da faixa mais antiga usada na validação. No histórico, refere-se à data do período de vendas. Não é a idade do cache.'
         self.headers['depth']+=' Informativo: última cotação ou média histórica, sem lucro projetado.'
-        self.headers['risk']='Divergências moderadas são alertas. Preço excluído: diferença extrema (10x ou mais) com referência ou falta de consenso; não entra no lucro. Consulte os preços por cidade.'
+        self.headers['risk']='Desvios frente à mediana podem retirar a operação das prioridades. Preço excluído: diferença extrema (10x ou mais) com referência ou falta de consenso; não entra no lucro. Consulte os preços por cidade.'
         self.headers['quality']='Qualidade da cotação e do produto. Revenda separada nas cinco qualidades; produção calculada na normal, sem adivinhar a chance de qualidade superior.'
         self.headers['status']='Lucro / Prejuízo / Sem margem: resultado calculado. Inviável: lote ou liquidez insuficiente. Só cotação: preço real informativo, sem cálculo válido. Sem dados: nenhum registro utilizável. Clique para ver o motivo.'
         self.headers['qty']='Clique para editar a quantidade. Enter confirma, Esc cancela. A simulação não confirma estoque; uma linha validada recalcula pelas ofertas. O automático escolhe o lote de maior lucro do plano.'
@@ -2779,6 +2880,10 @@ class App(tk.Tk):
         tools=ttk.Frame(self.page);tools.pack(fill='x',before=frame,pady=(0,4))
         self.clear_sheet_button=ttk.Button(tools,text='Limpar filtros das colunas',command=self.reset_sheet)
         self.clear_sheet_button.pack(side='left')
+        self.top_only=tk.BooleanVar(value=False)
+        self.unique_routes=tk.BooleanVar(value=False)
+        for title,var in [('Só priorizar',self.top_only),('Melhor rota por item',self.unique_routes)]:
+            ttk.Checkbutton(tools,text=title,variable=var,command=self.refresh).pack(side='left',padx=4)
         self.sheet_status=tk.StringVar(value='Clique no título de uma coluna para filtrar ou ordenar.')
         ttk.Label(tools,textvariable=self.sheet_status).pack(side='left',padx=8)
         self.total_width=sum(c[2] for c in self.cols);self.row_h=57;self.draw_header();self.header.bind('<Motion>',self.header_hover);self.header.bind('<Button-1>',self.header_click);self.header.bind('<Button-3>',self.header_click);self.header.bind('<Leave>',lambda e:self.hide_tip());self.table.bind('<Double-1>',self.detail);self.table.bind('<Button-1>',self.click_cell);self.table.bind('<MouseWheel>',lambda e:self.table.yview_scroll(-int(e.delta/120),'units'));self.table.bind('<Button-4>',lambda e:self.table.yview_scroll(-3,'units'));self.table.bind('<Button-5>',lambda e:self.table.yview_scroll(3,'units'))
@@ -3263,6 +3368,15 @@ class App(tk.Tk):
         c=citylist[0];text=CITY_LABEL.get(c,c)+(f'  +{len(citylist)-1} cidade(s)' if multi else '')
         self.table.create_text(x+8 if multi else x+43,y+19 if multi else y,text=text,anchor='w',fill='#47311f',font=(UI_FONT,9 if multi else 10))
     def sheet_cell(self,r,k,status):
+        if k in ('demand','rating','safe','trend','active_days','turnover'):
+            flow=r.get('flow') or {}
+            if k=='demand':v=flow.get('label','Sem dados')
+            elif k=='rating':v=r.get('rating','—')
+            elif k=='trend':v=flow.get('change')
+            elif k=='active_days':v=flow.get('active')
+            else:v=r.get(k)
+            number=isinstance(v,(int,float))
+            return {},v,number,(money(v,2 if k in ('trend','turnover') else 0) if number else v or '—')
         if k in ('kg','load','profitkg'):
             v=hist.weight_cell(r,k)
             return {},v,v is not None,money(v,2 if k=='profitkg' else 4)
@@ -3293,6 +3407,7 @@ class App(tk.Tk):
             self.draw_header()
 
     def reset_sheet(self):
+        self.top_only.set(False);self.unique_routes.set(False);self.sort.set('Oportunidades')
         self.sheet.reset()
         self.sheet_changed()
 
@@ -3322,8 +3437,12 @@ class App(tk.Tk):
                     obs,v,number,txt=self.sheet_cell(r,k,status)
                     color=('#3d6428' if status=='Lucro' else '#922e27' if status=='Prejuízo' else '#805720') if k=='status' else '#3d6428' if k in ('profit','total','roi','spf','delta') and number and v>0 else '#922e27' if k in ('profit','total','roi','spf','delta') and number and v<0 else '#47311f'
                     if k=='risk' and v=='Preço excluído':color='#922e27'
+                    if k in ('demand','rating'):
+                        color=('#16563c' if v in ('Alta','Muito alta','Priorizar') else '#933526' if v in ('Evitar','Baixa','Cautela') else '#74511e')
+                        self.table.create_rectangle(x+4,mid-14,x+w-4,mid+14,fill={'#16563c':'#cde4c1','#933526':'#f6c4af'}.get(color,'#f6e1ba'),outline='')
+                    if k=='safe' and number:color='#16563c' if v>0 else '#933526'
                     if k in ('raw_quote','raw_age','raw_source') and str(obs.get('source','')).startswith(LOCAL_SOURCE) and recent(obs.get('stamp'),5/60):color='#3d6428'
-                    self.table.create_text(x+w-8 if number else x+8,mid,text=txt,anchor='e' if number else 'w',fill=color,font=(UI_FONT,10,'bold' if k in ('profit','total') else 'normal'))
+                    self.table.create_text(x+w-8 if number else x+8,mid,text=txt,anchor='e' if number else 'w',fill=color,font=(UI_FONT,10,'bold' if k in ('profit','total','rating','demand','safe') else 'normal'))
                 x+=w
         self.table.configure(scrollregion=(0,0,self.total_width,max(1,len(self.visible)*self.row_h)))
         if not self.visible:self.table.create_text(18,30,text='Nenhum resultado nesta seleção. Atualize o mercado ou mude os filtros.',anchor='w',fill='#77624c')
@@ -3349,7 +3468,7 @@ class App(tk.Tk):
         content.bind('<Configure>',lambda e:canvas.configure(scrollregion=canvas.bbox('all')));canvas.bind('<Configure>',lambda e:canvas.itemconfigure(window,width=e.width))
         left=ttk.Frame(content);left.pack(side='left',fill='both',expand=True,padx=8);right=ttk.Frame(content);right.pack(side='left',fill='both',expand=True,padx=8)
         group=ttk.LabelFrame(left,text='Parâmetros de análise',padding=10);group.pack(fill='x')
-        fields=[('servidor','Servidor'),('capital','Capital disponível (prata)'),('foco_disponivel','Foco disponível'),('eficiencia_foco','Eficiência de foco (0 = base)'),('taxa_nutricao_estacao','Estação: prata / 100 nutrição'),('idade_max_horas','Idade máxima do preço (h)'),('idade_max_ofertas_horas','Idade máxima das ofertas (h)'),('vendas_min_dia','Volume mínimo diário'),('participacao','Participação nas vendas (%)'),('dias','Horizonte de venda (dias)'),('lote_max','Limite de unidades por lote'),('lote_estimado_max','Teto sem estoque verificado'),('auto_orderbook_items','Produtos para validar automaticamente (0–100)'),('carga_kg','Carga livre em kg (0 = sem limite)'),('transporte_un','Reserva logística por unidade'),('imposto_premium','Imposto Premium (%)'),('imposto_sem_premium','Imposto sem Premium (%)'),('taxa_ordem','Taxa de ordem (%)')]
+        fields=[('servidor','Servidor'),('capital','Capital disponível (prata)'),('foco_disponivel','Foco disponível'),('eficiencia_foco','Eficiência de foco (0 = base)'),('taxa_nutricao_estacao','Estação: prata / 100 nutrição'),('idade_max_horas','Idade máxima do preço (h)'),('idade_max_ofertas_horas','Idade máxima das ofertas (h)'),('vendas_min_dia','Volume mínimo diário'),('lucro_minimo','Lucro mínimo do lote'),('roi_minimo','ROI mínimo (%)'),('margem_seguranca','Margem de segurança (%)'),('participacao','Participação nas vendas (%)'),('dias','Horizonte de venda (dias)'),('lote_max','Limite de unidades por lote'),('lote_estimado_max','Teto sem estoque verificado'),('auto_orderbook_items','Produtos para validar automaticamente (0–100)'),('carga_kg','Carga livre em kg (0 = sem limite)'),('transporte_un','Reserva logística por unidade'),('imposto_premium','Imposto Premium (%)'),('imposto_sem_premium','Imposto sem Premium (%)'),('taxa_ordem','Taxa de ordem (%)')]
         self.setting_labels=dict(fields)
         for i,(k,l) in enumerate(fields):
             label=ttk.Label(group,text=l+'  ⓘ');label.grid(row=i,column=0,sticky='w',pady=2);v=tk.StringVar(value=str(self.cfg[k]));self.vars[k]=v; w=ttk.Combobox(group,textvariable=v,values=['west','europe','east'],state='readonly',width=18) if k=='servidor' else ttk.Entry(group,textvariable=v,width=20);w.grid(row=i,column=1,sticky='w',padx=8);self.config_tip(label,k);self.config_tip(w,k)
@@ -3361,6 +3480,18 @@ class App(tk.Tk):
                 v=tk.BooleanVar(value=c in self.cfg[k]);self.cityvars[k][c]=v;w=ttk.Checkbutton(g,text=c,variable=v);w.grid(row=i//3,column=i%3,sticky='w',padx=5);self.config_tip(w,k)
         w=ttk.Button(right,text='Salvar configurações',command=self.save_settings);w.pack(anchor='w',pady=8);self.config_tip(w,'save')
         ttk.Label(right,text='As especialidades das cidades são automáticas por categoria.\nUse a aba Bônus diário para selecionar as categorias do dia.\nTaxas e eficiência são estimativas ajustáveis.',wraplength=450).pack(anchor='w')
+        fees=ttk.LabelFrame(right,text='Tarifas por 100 de nutrição',padding=6)
+        fees.pack(fill='x',pady=5)
+        self.station_vars={}
+        for j,t in enumerate(('Cidade','Refino','Craft')):
+            ttk.Label(fees,text=t).grid(row=0,column=j,padx=6)
+        for i,city in enumerate(PRODUCTION_CITIES,1):
+            ttk.Label(fees,text=city).grid(row=i,column=0,sticky='w',padx=6)
+            for j,kind in enumerate(('refino','craft'),1):
+                v=tk.StringVar(value=str(self.cfg.get('estacoes',{}).get(city,{}).get(kind,'')))
+                self.station_vars[city,kind]=v
+                ttk.Entry(fees,textvariable=v,width=10).grid(row=i,column=j,padx=4,pady=1)
+        ttk.Label(fees,text='Em branco usa a tarifa geral. Zero indica estação gratuita.').grid(row=8,columnspan=3,pady=3)
     def select_category(self,event=None):
         selected=self.category_tree.selection()
         if not selected:return
@@ -3430,6 +3561,10 @@ class App(tk.Tk):
                 c[k]=[n for n,v in vs.items() if v.get()]
                 if not c[k]:raise ValueError('Selecione ao menos uma cidade em '+k)
             if not 0<c['participacao']<=100 or not c['dias'] or not c['capital'] or not c['lote_max'] or not c['lote_estimado_max']:raise ValueError('Capital, lote, dias e participação precisam ser positivos; participação até 100%.')
+            if c['margem_seguranca']>=100:raise ValueError('Margem de segurança deve ser menor que 100%.')
+            c['estacoes']={}
+            for (city,kind),var in self.station_vars.items():
+                if var.get().strip():c['estacoes'].setdefault(city,{})[kind]=setting_number('taxa_nutricao_estacao',var.get(),None,city)
             if c['servidor'] not in ('west','europe','east'):raise ValueError('Servidor inválido')
             if not 0<c['idade_max_horas']<=168:raise ValueError('Idade máxima do preço: maior que zero e até 168 horas.')
             for k in ('foco_disponivel','lote_max','lote_estimado_max','auto_orderbook_items'):
@@ -3456,7 +3591,13 @@ class App(tk.Tk):
                     try:catalog()
                     except Exception:pass
                 data=snapshot_read()
-                if data:self.messages.put(('snapshot',data))
+                if data:
+                    now=time.time()
+                    for row in data['rows']:
+                        if row.get('plan'):
+                            row['price_time']=quote_timestamp(row.get('stamp'))
+                            dm.assess(row,data['cfg'],now)
+                    self.messages.put(('snapshot',data))
             except Exception:pass  # cache opcional; não impede abrir o programa
         threading.Thread(target=work,daemon=True).start()
     def cancel_update(self):
@@ -3537,7 +3678,7 @@ class App(tk.Tk):
                         for r in new:
                             q=manual.get(r['key'])
                             if q:
-                                try:r.update(simulate_quantity(self.last_cfg,r,q))
+                                try:r.update(simulate_quantity(self.last_cfg,r,q));dm.assess(r,self.last_cfg,time.time())
                                 except ValueError:pass  # nova quantidade precisa respeitar limites atuais
                         self.rows=[r for r in self.rows if r['uid'] not in targets]+new;self.last_prices=p;self.previous={k:v for k,v in self.previous.items() if k.split('|',1)[0] not in targets};self.refresh(keep_page=True)
                         self.freshness.set('Dados locais aplicados '+datetime.now().strftime('%H:%M:%S')+' • '+str(len(targets))+' itens recalculados (histórico da última consulta)')
@@ -3588,9 +3729,11 @@ class App(tk.Tk):
         q=norm_text(self.search.get());kind=self.kind.get();cat=self.cat.get();status=self.result_filter.get();sort=self.sort.get() if self.sheet.order or self.sort.get()!='Cabeçalho' else 'Lucro lote';enc=self.enchant_filter.get();base=self.depth_filter.get();group=self.group_filter;quality_filter=self.quality_filter.get()
         if self._name_cache_owner is not self.names:self._name_cache.clear();self._name_cache_owner=self.names
         labels=self._name_cache
-        key={'Cabeçalho':'total','Lucro lote':'total','Lucro unitário':'profit','ROI':'roi','Prata/foco':'spf','Volume':'volume','Nome':'uid'}[sort]
+        key={'Oportunidades':'priority','Lucro conservador':'safe','Cabeçalho':'total','Lucro lote':'total','Lucro unitário':'profit','ROI':'roi','Prata/foco':'spf','Volume':'volume','Nome':'uid'}[sort]
         rows=[]
+        top_only=self.top_only.get()
         for r in self.rows:
+            if top_only and r.get('rating')!='Priorizar':continue
             if kind!='Todas' and not r['op'].startswith(kind):continue
             if cat!='Todas' and r['cat']!=cat and production_family(r['cat'])!=cat:continue
             if enc!='Todos' and enc!=f'.{enchant_level(r["uid"])}':continue
@@ -3606,7 +3749,14 @@ class App(tk.Tk):
             rows.append(r)
         self.sheet_rows=rows
         rows=self.sheet.apply(rows)
+        if self.unique_routes.get():
+            best={}
+            for r in rows:
+                token=(r['uid'],r.get('quality',1))
+                if token not in best or dm.priority(r)>dm.priority(best[token]):best[token]=r
+            rows=list(best.values())
         if self.sheet.order:rows=self.sheet.sort(rows)
+        elif sort=='Oportunidades':rows.sort(key=dm.priority,reverse=True)
         elif sort=='Nome':rows.sort(key=lambda r:labels[r['uid']])
         else:rows.sort(key=lambda r:r.get(key) if r.get(key) is not None else -math.inf,reverse=True)
         titles={key:title for key,title,_ in self.all_cols}
@@ -3620,7 +3770,7 @@ class App(tk.Tk):
             if self.sort.get()!='Cabeçalho':self.sort.set('Cabeçalho')
         elif self.sort.get()=='Cabeçalho':self.sort.set('Lucro lote')
         self.sheet_status.set('   |   '.join(parts) or 'Clique no título para filtrar ou ordenar. O fundo verde indica filtro ativo.')
-        self.clear_sheet_button.configure(state='normal' if parts else 'disabled')
+        self.clear_sheet_button.configure(state='normal' if parts or top_only or self.unique_routes.get() else 'disabled')
         offset=self.table.yview()[0] if keep_page else 0;self.filtered=rows;self.page_index=min(self.page_index,self.page_count()-1) if keep_page else 0;self.render_page();self.table.yview_moveto(offset)
         if not self.running:self.status.set(f"{len(rows):,} resultados filtrados • {sum(r.get('depth_report') is not None for r in rows)} com ofertas observadas • Demais resultados são estimativas ou sem dados.".replace(',','.'))
     def cell_at(self,event):
@@ -3635,7 +3785,7 @@ class App(tk.Tk):
         if i is None:return
         self.cancel_quantity();self.select_row(event)
         if key=='qty':self.edit_quantity(i,left,width);return 'break'
-        if key in ('capital','cost','price','raw_quote','raw_age','raw_source','age','reference','profit','total','roi','focus','spf','volume','depth','delta'):
+        if key in ('demand','rating','safe','active_days','trend','turnover','capital','cost','price','raw_quote','raw_age','raw_source','age','reference','profit','total','roi','focus','spf','volume','depth','delta'):
             self.open_detail(self.visible[i],key);return 'break'
     def detail(self,event):
         i,key,_,_=self.cell_at(event)
@@ -3664,7 +3814,7 @@ class App(tk.Tk):
             self.cancel_quantity();self.change_quantity(r,q);return 'break'
         entry.bind('<Return>',commit);entry.bind('<Escape>',lambda e:self.cancel_quantity());entry.bind('<FocusOut>',lambda e:self.cancel_quantity())
     def redraw_quantity(self):
-        if self.sheet.rules or self.sheet.order:
+        if self.sheet.rules or self.sheet.order or self.sort.get()=='Oportunidades' or self.top_only.get() or self.unique_routes.get():
             self.refresh(True)
             return
         offset=self.table.yview()[0];self.render_page();self.table.yview_moveto(offset)
@@ -3685,7 +3835,7 @@ class App(tk.Tk):
             valid_mats=all(u in r.get('input_quotes',{}) and recent(r['input_quotes'][u].get('stamp'),cfg['idade_max_horas']) for u in r['plan'])
             if not valid_sale or not valid_mats:
                 messagebox.showwarning('Preços vencidos','Atualize o mercado antes de simular a quantidade. Há cotações fora da validade.');return
-            try:r.update(simulate_quantity(cfg,r,q))
+            try:r.update(simulate_quantity(cfg,r,q));dm.assess(r,cfg,time.time())
             except ValueError as ex:messagebox.showerror('Quantidade',str(ex));return
             self.previous.pop(r['key'],None);self.redraw_quantity();self.status.set('Simulação manual sobre os preços da última análise — estoque não confirmado; lista mantém a ordem até novo filtro.')
             if self.detail_row is r and self.details_page.winfo_ismapped():self.open_detail(r,'qty')
@@ -3701,7 +3851,7 @@ class App(tk.Tk):
             self.depth_running=False;self.btn.configure(state='normal')
             if not ok:messagebox.showwarning('Quantidade não validada',data+'\nA linha anterior foi mantida.');return
             if any(x is r for x in self.rows):
-                apply_depth_result(r,data,'quantidade manual');self.previous.pop(r['key'],None);self.redraw_quantity();self.status.set('Quantidade exata recalculada — ofertas observadas, não garantidas.')
+                apply_depth_result(r,data,'quantidade manual');dm.assess(r,cfg,time.time());self.previous.pop(r['key'],None);self.redraw_quantity();self.status.set('Quantidade exata recalculada — ofertas observadas, não garantidas.')
                 if self.detail_row is r and self.details_page.winfo_ismapped():self.open_detail(r,'qty')
         threading.Thread(target=work,daemon=True).start();self.after(100,poll_result)
     def open_detail(self,r,field=None,tab_label=None):
@@ -3739,6 +3889,27 @@ class App(tk.Tk):
             for name,w in zip(cols,widths):t.heading(name,text=name);t.column(name,width=w,minwidth=70,anchor='w' if name in ('Cidade','Material','Compra em') else 'e')
             t.tag_configure('odd',background='#f0d8b2');t.tag_configure('even',background='#e4c49c');t.enable_filters();return t
         general=panel('Visão geral')
+        demand_tab=panel('Saída')
+        section(demand_tab,'Vendas observadas • '+CITY_LABEL.get(r.get('dest'),r.get('dest') or 'Sem destino'))
+        hint(demand_tab,dm.summary(r,cfg))
+        flow=r.get('flow')
+        if flow:
+            graph=tk.Canvas(demand_tab,height=155,bg='#f9e8cb',highlightthickness=0)
+            graph.pack(fill='x',pady=4)
+            def plot(event):
+                graph.delete('all')
+                step=event.width/7
+                top=max(v or 0 for v in flow['counts']) or 1
+                for i,count in enumerate(flow['counts']):
+                    x=step*(i+.5);height=96*(count or 0)/top
+                    if count:
+                        graph.create_rectangle(x-step*.29,125-height,x+step*.29,125,fill='#30684f' if i>=4 else '#947049',outline='')
+                    graph.create_text(x,114-height,text=money(count) if count else '—',fill='#402c17',font=(UI_FONT,9,'bold'))
+                    graph.create_text(x,140,text=datetime.fromtimestamp((flow['day']-7+i)*86400,timezone.utc).strftime('%d/%m'),fill='#493525')
+            graph.bind('<Configure>',plot)
+        hint(demand_tab,f"Cenário conservador: receita líquida −{cfg.get('margem_seguranca',3):g}% e custo +{cfg.get('margem_seguranca',3):g}%. Para anúncio ou venda sem livro completo, o preço também é limitado à referência disponível. O volume diário limita o efeito de picos e de quedas recentes. A cobertura pode ser parcial.")
+        hint(demand_tab,"Priorizar exige margem, volume e ofertas observadas. Confira as ordens antes de negociar. Vendas diretas dependem das ordens de compra disponíveis.")
+
         metrics=tk.Frame(general,bg='#ecd0a9');metrics.pack(fill='x',pady=(0,8))
         for i,(title,value,fg) in enumerate([('RESULTADO',label,color),('LUCRO DO LOTE',money(r.get('total')),'#3d6428' if (r.get('total') or 0)>0 else '#922e27' if (r.get('total') or 0)<0 else '#54351d'),('CAPITAL NECESSÁRIO',money(r.get('capital')),'#54351d'),('RETORNO (ROI)',money(r.get('roi'),1)+('%' if r.get('roi') is not None else ''),'#54351d')]):
             metrics.columnconfigure(i,weight=1,uniform='metric');card=tk.Frame(metrics,bg='#f4dfbd',highlightthickness=1,highlightbackground='#b69970',padx=10,pady=10);card.grid(row=0,column=i,sticky='nsew',padx=3)
@@ -3833,8 +4004,9 @@ class App(tk.Tk):
         if field in self.headers:lines.extend(['','Coluna selecionada: '+self.headers[field]])
         text_area(technical,'\n'.join(lines))
         default='Preços por cidade' if field in ('price','raw_quote','raw_age','raw_source','age','reference','volume','quality') else 'Materiais e ofertas' if field in ('cost','depth') else 'Visão geral'
+        if field in ('demand','volume','rating','safe','trend','active_days','turnover'):default='Saída'
         purchases=panel('Compras realizadas');self.build_auto_purchases(purchases,r)
-        lookup={'Visão geral':general,'Preços por cidade':citytab,'Materiais e ofertas':materials,'Fontes e cálculo':technical,'Compras realizadas':purchases}
+        lookup={'Visão geral':general,'Saída':demand_tab,'Preços por cidade':citytab,'Materiais e ofertas':materials,'Fontes e cálculo':technical,'Compras realizadas':purchases}
         self.detail_tab_label=tab_label if tab_label in lookup else default;tabs.select(lookup[self.detail_tab_label]);loaded=[False]
         def tab_change(event=None):
             self.detail_tab_label=tabs.tab(tabs.select(),'text')
