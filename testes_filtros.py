@@ -39,7 +39,7 @@ class Mercado(unittest.TestCase):
         self.f = a.sheet
 
     def test_todas_as_colunas(self):
-        self.assertEqual(len(self.app.all_cols),27)
+        self.assertEqual(len(self.app.all_cols),30)
         data = [sample(1), sample(2)]
         for key, _, _ in self.app.all_cols:
             with self.subTest(key=key):
