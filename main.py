@@ -13,6 +13,9 @@ from statistics import median
 import tkinter as tk
 from tkinter import ttk, messagebox, font as tkfont
 UI_FONT="Trebuchet MS"
+if __name__ == "__main__" and not getattr(sys, "frozen", False) and len(sys.argv) == 1:
+    from ambiente_ama import start_if_needed
+    start_if_needed(__file__)
 try:
     from PIL import Image, ImageTk
     from io import BytesIO
@@ -1468,6 +1471,9 @@ class IntegratedCapture:
             with self.lock:self.status='Escutando UDP 5056; identificação automática de cidade'
             while not self.stop_event.is_set():sniff(iface=ifaces,filter='udp port 5056',store=False,timeout=1,prn=packet)
             with self.lock:self.status='Captura parada'
+        except ModuleNotFoundError as ex:
+            with self.lock:
+                self.status=f'Módulo ausente: {ex.name}. Confira o Python em Diagnóstico.'
         except Exception as ex:
             with self.lock:self.status='Captura indisponível: '+str(ex)[:160]
 
@@ -2963,7 +2969,7 @@ class App(tk.Tk):
         def work():
             try:
                 checks=installation_checks();lines=[f'{k}: {"OK" if v["ok"] else "FALHA"} — {v["detail"]}' for k,v in checks.items()]
-                lines+=['','Driver: '+network_driver_check()]
+                lines+=['',f'Python {sys.version.split()[0]} • {sys.executable}','Driver: '+network_driver_check()]
                 try:
                     with db_session() as db:db.execute('SELECT 1').fetchone()
                     lines+=['Banco SQLite: acesso local OK']
