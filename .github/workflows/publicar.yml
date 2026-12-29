@@ -1,0 +1,49 @@
+name: Publicar AMA para Windows
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: ama-releases
+  cancel-in-progress: false
+jobs:
+  publicar:
+    if: github.ref == 'refs/heads/main' && !github.event.repository.private
+    runs-on: windows-2022
+    timeout-minutes: 35
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Preparar e testar o atualizador
+        run: |
+          python configurar_ci.py
+          if ($LASTEXITCODE) { exit 1 }
+          python -m unittest discover -p "testes*.py" -v
+      - name: Instalar dependências
+        run: |
+          if (!(Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup --version=6.4.3 -y --no-progress
+            if ($LASTEXITCODE) { exit 1 }
+          }
+          python -m pip install -r requirements-build.txt
+      - name: Compilar e testar a instalação
+        run: python build_windows.py
+      - name: Publicar no GitHub Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $head = gh api "repos/$env:GITHUB_REPOSITORY/commits/main" --jq .sha
+          if ($LASTEXITCODE) { exit 1 }
+          if ($head -ne $env:GITHUB_SHA) { Write-Host "Existe um commit mais novo."; exit 0 }
+          $auto = 14 + [int]$env:GITHUB_RUN_NUMBER
+          $setup = "dist/AlbionMarketAnalyzer_Auto${auto}_Setup_x64.exe"
+          gh release create "v5.1.7.$auto" $setup dist/SHA256SUMS.txt --target "$env:GITHUB_SHA" --latest --title "Albion Market Analyzer 5.1.7 Auto $auto" --generate-notes
