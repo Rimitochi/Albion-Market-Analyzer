@@ -2764,7 +2764,13 @@ def installation_checks():
         import ama_updater
         assert ama_updater.parse_version('v5.1.7.15')==(5,1,7,15)
         return 'Atualizador disponível; canal: '+(ama_updater.UPDATE_REPOSITORY or 'não configurado')
-    for name,check in [('Atualizador',updater_check),('Requests',lambda:requests.__version__),('Pillow',pillow_check),('Scapy',scapy_check),('SQLite',lambda:sqlite3.sqlite_version),('Tcl/Tk',lambda:tk.Tcl().eval('info patchlevel'))]:
+    def avalon_check():
+        from avalon import read_catalog, ASSETS
+        rows=read_catalog()
+        if len(rows)!=400 or not (ASSETS/'AVALON_ATLAS_LICENSE.txt').is_file():
+            raise RuntimeError('Catálogo de Avalon incompleto.')
+        return f'{len(rows)} mapas no catálogo local'
+    for name,check in [('Avalon',avalon_check),('Atualizador',updater_check),('Requests',lambda:requests.__version__),('Pillow',pillow_check),('Scapy',scapy_check),('SQLite',lambda:sqlite3.sqlite_version),('Tcl/Tk',lambda:tk.Tcl().eval('info patchlevel'))]:
         try:report[name]={'ok':True,'detail':str(check())}
         except Exception as ex:report[name]={'ok':False,'detail':str(ex)}
     return report
@@ -2904,6 +2910,8 @@ class App(tk.Tk):
         api=SimpleNamespace(db_session=db_session, CITIES=CITIES, CITY_LABEL=CITY_LABEL, UI_FONT=UI_FONT,
                             display_name=display_name, QUALITY_LABELS=QUALITY_LABELS, money=money)
         self.ledger=History(self,api,side)
+        from painel_avalon import AvalonPanel
+        self.avalon_panel=AvalonPanel(self,side,ROOT)
         self.build_auto_chest(side);self.build_system_diagnostics(side);self.update_panel=UpdatePanel(self,side,ROOT);self.build_settings();self.build_daily_tab(None);self.show_page('Mercado');self.render_page();self.after(100,self.poll);self.after(100,self.poll_icons);self.after(150,self.restore_snapshot)
         if self.unknown_bonuses:self.after(200,lambda:messagebox.showwarning('Bônus antigos','Categorias antigas não reconhecidas: '+', '.join(self.unknown_bonuses)))
     def build_auto_chest(self,side):

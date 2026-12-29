@@ -19,3 +19,6 @@ dist/
 ama_build_version.iss
 build-setup-name.txt
 ama_version_info.txt
+
+!avalon_catalog.json
+/avalon/

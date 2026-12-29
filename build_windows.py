@@ -46,6 +46,7 @@ if __name__ == "__main__":
     run(py, "-m", "PyInstaller", "--noconfirm", "--clean", "--onefile", "--windowed",
         "--noupx", "--name", "AlbionMarketAnalyzer", "--icon", "AMA.ico",
         "--version-file", "ama_version_info.txt", "--add-data", "AMA.ico:.",
+        "--add-data", "avalon_catalog.json:.", "--add-data", "AVALON_ATLAS_LICENSE.txt:.",
         "--collect-all", "scapy", "--collect-data", "certifi", "main.py")
     iscc = Path(os.environ["ProgramFiles(x86)"])/"Inno Setup 6"/"ISCC.exe"
     run(iscc, "AlbionMarketAnalyzer.iss")
@@ -59,6 +60,6 @@ if __name__ == "__main__":
     run(installed, "--verificar-bibliotecas", report)
     data = json.loads(report.read_text(encoding="utf8"))
     print(data)
-    if not data["ok"] or UPDATE_REPOSITORY not in data["checks"]["Atualizador"]["detail"]:
+    if not data["ok"] or not data["checks"]["Avalon"]["ok"] or UPDATE_REPOSITORY not in data["checks"]["Atualizador"]["detail"]:
         sys.exit("O instalador não passou no teste do canal.")
     run(py, "preparar_build.py", "--finalizar")

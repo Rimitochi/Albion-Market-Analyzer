@@ -23,11 +23,6 @@ jobs:
         with:
           python-version: '3.12'
           architecture: x64
-      - name: Preparar e testar o atualizador
-        run: |
-          python configurar_ci.py
-          if ($LASTEXITCODE) { exit 1 }
-          python -m unittest discover -p "testes*.py" -v
       - name: Instalar dependências
         run: |
           if (!(Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
@@ -35,6 +30,11 @@ jobs:
             if ($LASTEXITCODE) { exit 1 }
           }
           python -m pip install -r requirements-build.txt
+      - name: Preparar e testar o atualizador
+        run: |
+          python configurar_ci.py
+          if ($LASTEXITCODE) { exit 1 }
+          python -m unittest discover -p "testes*.py" -v
       - name: Compilar e testar a instalação
         run: python build_windows.py
       - name: Publicar no GitHub Releases

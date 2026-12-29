@@ -28,3 +28,44 @@ Para testar, instale a primeira versão, altere uma linha deste README e envie a
 Se uma publicação falhar, confira o primeiro passo vermelho em Actions. Se aparecer erro 403 na publicação, confira as permissões de escrita em Contents para Actions e as restrições da organização. Corrija e mande um novo commit. Para reverter um erro já publicado, reverta o commit e publique uma versão de número maior. O cliente bloqueia versões anteriores.
 
 Proteja a conta com autenticação em dois fatores e limite quem pode enviar alterações à main. Quem controla as publicações pode distribuir executáveis. O SHA-256 verifica o arquivo recebido. O instalador não inclui assinatura digital de editor e o Windows pode exibir um aviso.
+
+## Mapas de Avalon
+
+O botão **Mapas • Avalon** abre uma janela independente do mercado. O catálogo
+offline inclui 400 nomes, tiers de mapas, pontos grandes/pequenos por recurso,
+baús e entradas de masmorras. Filtre por esses campos ou pesquise parte do nome.
+O tier do mapa não equivale ao tier de cada ponto de coleta. Os dados são
+estáticos, sem temporizadores, conexões atuais ou posição de jogadores.
+
+Ao selecionar um mapa, a imagem de referência é consultada sob demanda em
+[Avalon Atlas](https://github.com/Pililink/Avalon-Atlas) (commit
+`b99f7abf064935a966813b394aad5456f653c165`); apenas metadados são empacotados.
+Quantidades de pontos por tamanho, baús e entradas foram conferidas com
+[All Things Albion](https://allthingsalbion.com/en/zones/roads) (dados
+1.32.050, consultados em 29/12/2026). Crédito e licença MIT de Avalon Atlas em
+`AVALON_ATLAS_LICENSE.txt`. As imagens de referência continuam na fonte; a
+disponibilidade depende dela. Sem internet, fotos próprias e dados do catálogo
+continuam acessíveis.
+
+No Windows, ative os atalhos na janela Avalon durante a sessão, se permitido
+pelas regras do jogo:
+
+- **N:** captura a janela visível após abrir o mapa; revise o nome e a imagem
+  antes de salvar, pois N também pode fechá-lo. Não há envio de teclas ao jogo.
+- **Ctrl+Shift+M:** mantenha o cursor sobre o nome visível do portal, no mapa ou
+  minimapa, e acione o atalho para OCR local. Somente uma correspondência exata
+  e única seleciona um mapa; em caso de dúvida, use a busca manual.
+- Também é possível importar ou colar prints e pesquisar manualmente.
+- **Salvar captura:** confirme o nome, inclusive para mapas desconhecidos.
+  O PNG mantém a resolução original. O acervo é local em `avalon/` dentro da
+  pasta de dados do AMA; o instalador não substitui esses arquivos. Faça cópias
+  dessa pasta para transportar ou manter backup dos prints.
+
+A janela é normal, sem sobreposição forçada; use um segundo monitor ou o jogo
+em modo janela lado a lado. Os atalhos são desligados ao fechar a janela e
+nunca leem memória do jogo, enviam comandos, mapeiam ligações entre portais ou
+registram automaticamente caminhos. O OCR usa os idiomas instalados do
+Windows; na ausência de OCR, digite o nome.
+Confira os [termos do Albion Online](https://albiononline.com/terms_and_conditions)
+e a orientação sobre ferramentas de mapeamento antes de usar atalhos durante
+o jogo. O AMA não garante que ferramentas de terceiros sejam aprovadas.
