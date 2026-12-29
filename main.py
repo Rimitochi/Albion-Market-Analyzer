@@ -21,6 +21,7 @@ except ImportError:
 import requests
 from ama_update_config import APP_VERSION
 from ama_update_ui import UpdatePanel
+from filtros import Filters, FilterTable, EMPTY
 AMA_LABEL=".".join(map(str,APP_VERSION[:3]))+" Auto "+str(APP_VERSION[3])
 
 ROOT = (Path(os.environ.get('LOCALAPPDATA') or (Path.home() / 'AppData' / 'Local')) / 'AlbionMarketAnalyzer') if getattr(sys,'frozen',False) else Path(__file__).resolve().parent
@@ -2684,7 +2685,7 @@ class App(tk.Tk):
         except tk.TclError:pass
         self.cfg=migrate_config(load(CONFIG,{})); self.cfg['mostrar_prejuizo']=True
         self.cfg['bonus_diario'],self.unknown_bonuses=normalize_bonus_map(self.cfg['bonus_diario'])
-        self.rows=[];self.source_report=['Atualize o mercado para ver o relatório de fontes.'];self._name_cache={};self._name_cache_owner=None;self.previous={};self.messages=queue.Queue();self.running=False;self.names={};self.page_index=0;self.filtered=[];self.visible=[]
+        self.sheet=Filters(self.sheet_labels);self.sheet_rows=[];self.rows=[];self.source_report=['Atualize o mercado para ver o relatório de fontes.'];self._name_cache={};self._name_cache_owner=None;self.previous={};self.messages=queue.Queue();self.running=False;self.names={};self.page_index=0;self.filtered=[];self.visible=[]
         self.images={};self.icon_pending=set();self.icon_failed=set();self.image_slots={};self.tree_icon_slots={};self.current_icons=set();self.icon_pool=ThreadPoolExecutor(max_workers=6);self.icon_messages=queue.Queue()
         self.tip=None;self.tip_job=None;self.tip_key=None;self.selected_index=None
         global UI_FONT
@@ -2735,7 +2736,8 @@ class App(tk.Tk):
         for label,var,values,width in [('Pesquisar',self.search,None,18),('Operação',self.kind,['Todas','Refino','Craft','Refinar + craft','Revenda','Cotação','Sem dados'],15),('Resultado',self.result_filter,['Todos','Lucro','Prejuízo','Sem margem','Inviável','Só cotação','Sem dados'],13),('Ordenar',self.sort,['Lucro lote','Lucro unitário','ROI','Prata/foco','Volume','Nome'],14)]:
             ttk.Label(bar,text=label).pack(side='left',padx=(9,3));w=ttk.Entry(bar,textvariable=var,width=width) if values is None else ttk.Combobox(bar,textvariable=var,values=values,state='readonly',width=width);w.pack(side='left');var.trace_add('write',lambda *a:self.schedule_refresh())
         self.cols=[('uid','Item',315),('quality','Qualidade',100),('op','Operação',175),('buycities','Comprar',230),('prodcities','Produzir',230),('dest','Vender',150),('status','Resultado',115),('method','Venda',82),('depth','Base de cálculo',150),('risk','Atenção',150),('qty','Qtd.',75),('capital','Capital inicial',135),('cost','Custo/un',110),('price','Preço cálculo',115),('raw_quote','Cotação real',115),('raw_age','Idade cotação',110),('raw_source','Fonte cotação',155),('age','Idade cálculo',110),('reference','Ref. 7 dias',120),('profit','Lucro/un',115),('total','Lucro lote',130),('roi','ROI %',90),('focus','Foco total',110),('spf','Prata/foco',105),('volume','Vendas/dia',110),('delta','Variação/un',115),('cat','Categoria',170)]
-        self.all_cols=tuple((k,label,max(w,24+len(label)*8+14)) for k,label,w in self.cols);self.hidden_columns=set(self.cfg.get('hidden_columns',[])) if isinstance(self.cfg.get('hidden_columns',[]),list) else set();self.hidden_columns.intersection_update(k for k,_,_ in self.all_cols);self.hidden_columns.discard('uid');self.cols=[c for c in self.all_cols if c[0] not in self.hidden_columns]
+        self.sort.trace_add('write',self.reset_sheet_order)
+        self.all_cols=tuple((k,label,max(w,tkfont.Font(family=UI_FONT,size=10,weight='bold').measure(label)+71)) for k,label,w in self.cols);self.hidden_columns=set(self.cfg.get('hidden_columns',[])) if isinstance(self.cfg.get('hidden_columns',[]),list) else set();self.hidden_columns.intersection_update(k for k,_,_ in self.all_cols);self.hidden_columns.discard('uid');self.cols=[c for c in self.all_cols if c[0] not in self.hidden_columns]
         self.headers={'uid':'Nome em português do Brasil, tier e encantamento. Ícone obtido do render oficial do Albion.','op':'Tipo de operação. Raio dourado: foco na etapa final; círculo cinza: sem foco na etapa final. As etapas anteriores podem usar foco.','buycities':'Mercados onde comprar os insumos ou o item para revenda. Podem ser várias cidades; duplo clique mostra cada material.','prodcities':'Cidades de produção, incluindo as etapas de refino. A cidade final aparece primeiro. Não é necessariamente a cidade de compra.','dest':'Cidade onde vender o produto final. Mercado Negro não é local de produção.','status':'Lucro, prejuízo, falta de liquidez, lote inviável, preço suspeito, sem referência ou ausência de preços.','method':'Ordem: anúncio calculado pelo preço observado, sem garantia de venda. Direta: venda a ofertas de compra observadas (ou estimada, sem estoque validado).','qty':'Unidades estimadas, limitadas por capital, foco, lote e liquidez. Zero significa que a estratégia não atende aos limites.','capital':'Capital bruto do lote: materiais antes do retorno, estação, logística e taxa de anúncio quando aplicável.','cost':'Custo médio líquido por unidade, incluindo retorno de recursos, estação e reserva logística.','price':'Preço bruto usado no cálculo, antes de taxas. Na triagem, usa cotação observada; na venda direta validada, média ponderada das ordens observadas.','reference':'Mediana dos preços médios diários de vendas dos últimos 7 dias (mesmo ID e qualidade), local ou de pelo menos dois outros mercados. Divergências moderadas são alertas; diferenças extremas (10x ou mais) são excluídas dos cálculos.','profit':'Receita líquida após taxas menos custo líquido por unidade. Negativo = prejuízo.','total':'Lucro unitário multiplicado pelo tamanho do lote recomendado.','roi':'Lucro dividido pelo capital bruto necessário, incluindo taxa de anúncio quando aplicável, em porcentagem.','focus':'Reserva estimada de foco para o lote, incluindo o refino do estoque inicial de insumos. Pode sobrar foco quando houver reaproveitamento.','spf':'Lucro por ponto de foco usado. Não é o ganho incremental causado pelo foco.','volume':'Média diária observada na API comunitária. Pode ser incompleta.','delta':'Diferença no lucro unitário em relação à última análise comparável.','cat':'Família de produção usada no filtro e no bônus diário.'}
         self.headers['depth']='Estimado: cálculo com cotações reais, sem estoque conhecido. Atualizar mercado valida automaticamente as melhores alternativas. Livro observado: compra e venda direta recalculadas; Compra observada: venda por anúncio estimada. Não verificado: consulta falhou ou lote não confirmado.'
         self.headers['price']='Preço usado na estimativa ou último preço observado (linha Cotação). Preços antigos e históricos são informativos e não entram no cálculo de lucro. Na venda direta validada, é a média ponderada das ofertas.'
@@ -2753,6 +2755,11 @@ class App(tk.Tk):
         self.table=tk.Canvas(frame,bg='#d6b895',highlightthickness=0);self.table.grid(row=1,column=0,sticky='nsew')
         sy=ttk.Scrollbar(frame,orient='vertical',command=self.table.yview);sy.grid(row=1,column=1,sticky='ns');self.table.configure(yscrollcommand=sy.set)
         sx=ttk.Scrollbar(frame,orient='horizontal',command=self.scroll_x);sx.grid(row=2,column=0,sticky='ew');self.table.configure(xscrollcommand=sx.set)
+        tools=ttk.Frame(self.page);tools.pack(fill='x',before=frame,pady=(0,4))
+        self.clear_sheet_button=ttk.Button(tools,text='Limpar filtros das colunas',command=self.reset_sheet)
+        self.clear_sheet_button.pack(side='left')
+        self.sheet_status=tk.StringVar(value='Clique no título de uma coluna para filtrar ou ordenar.')
+        ttk.Label(tools,textvariable=self.sheet_status).pack(side='left',padx=8)
         self.total_width=sum(c[2] for c in self.cols);self.row_h=57;self.draw_header();self.header.bind('<Motion>',self.header_hover);self.header.bind('<Button-1>',self.header_click);self.header.bind('<Button-3>',self.header_click);self.header.bind('<Leave>',lambda e:self.hide_tip());self.table.bind('<Double-1>',self.detail);self.table.bind('<Button-1>',self.click_cell);self.table.bind('<MouseWheel>',lambda e:self.table.yview_scroll(-int(e.delta/120),'units'));self.table.bind('<Button-4>',lambda e:self.table.yview_scroll(-3,'units'));self.table.bind('<Button-5>',lambda e:self.table.yview_scroll(3,'units'))
         foot=ttk.Frame(self.page);foot.pack(fill='x',pady=8);self.page_label=tk.StringVar(value='Página 1 / 1');self.page_input=tk.StringVar(value='1')
         self.first_btn=ttk.Button(foot,text='|<',width=4,command=lambda:self.go_page(0));self.first_btn.pack(side='left');self.prev_btn=ttk.Button(foot,text='< Anterior',command=lambda:self.go_page(self.page_index-1));self.prev_btn.pack(side='left',padx=4);ttk.Label(foot,textvariable=self.page_label).pack(side='left',padx=8);self.next_btn=ttk.Button(foot,text='Próxima >',command=lambda:self.go_page(self.page_index+1));self.next_btn.pack(side='left');self.last_btn=ttk.Button(foot,text='>|',width=4,command=lambda:self.go_page(self.page_count()-1));self.last_btn.pack(side='left',padx=4);ttk.Entry(foot,textvariable=self.page_input,width=5).pack(side='left',padx=(10,3));ttk.Button(foot,text='Ir',width=4,command=self.jump_page).pack(side='left')
@@ -2791,9 +2798,9 @@ class App(tk.Tk):
         selected=self.chest_tree.selection()
         self.chest_detail_text.set(self.chest_details.get(selected[0],'Selecione uma linha para ver as cotações.') if selected else 'Selecione uma linha para ver as cotações.')
     def auto_table(self,parent,cols,widths):
-        frame=ttk.Frame(parent);frame.pack(fill='both',expand=True,pady=5);t=ttk.Treeview(frame,columns=cols,show='headings');sy=ttk.Scrollbar(frame,command=t.yview);sx=ttk.Scrollbar(frame,orient='horizontal',command=t.xview);sy.pack(side='right',fill='y');sx.pack(side='bottom',fill='x');t.pack(fill='both',expand=True);t.configure(yscrollcommand=sy.set,xscrollcommand=sx.set)
+        frame=ttk.Frame(parent);frame.pack(fill='both',expand=True,pady=5);t=FilterTable(frame,columns=cols,show='headings');sy=ttk.Scrollbar(frame,command=t.yview);sx=ttk.Scrollbar(frame,orient='horizontal',command=t.xview);sy.pack(side='right',fill='y');sx.pack(side='bottom',fill='x');t.pack(fill='both',expand=True);t.configure(yscrollcommand=sy.set,xscrollcommand=sx.set)
         for name,w in zip(cols,widths):t.heading(name,text=name);t.column(name,width=w,minwidth=65,anchor='w')
-        t.tag_configure('odd',background='#f0d8b2');t.tag_configure('even',background='#e4c49c');return t
+        t.tag_configure('odd',background='#f0d8b2');t.tag_configure('even',background='#e4c49c');t.enable_filters();return t
     def auto_chest_snapshot(self,srv):
         saved=ama_last_chest(srv)
         with self.capture.lock:
@@ -2803,7 +2810,7 @@ class App(tk.Tk):
         if self.auto_chest_busy:return
         srv=self.cfg['servidor'];snap=self.auto_chest_snapshot(srv);method=self.chest_method.get();cfg=dict(self.cfg);prices=getattr(self,'last_prices',{}) if getattr(self,'last_cfg',{}).get('servidor')==srv else {}
         if not snap:
-            self.chest_tree.delete(*self.chest_tree.get_children());self.chest_details.clear();self.chest_summary.set('0 itens');self.chest_note.set('Nenhum baú confirmado para esta região.');return
+            self.chest_tree.clear_rows();self.chest_details.clear();self.chest_summary.set('0 itens');self.chest_note.set('Nenhum baú confirmado para esta região.');return
         city,guid,stamp,slots=snap
         extra=self.auto_query_data.get(srv);external_books=extra[1] if extra else None
         self.chest_note.set(('PRÉVIA: contêiner ainda não confirmado como baú. ' if guid.startswith('candidato:') else '')+f'Último conteúdo observado: {CITY_LABEL.get(city,city)} • {datetime.fromtimestamp(stamp).strftime("%d/%m %H:%M:%S")} • {len(slots)} espaços. Pode ter mudado; reabra para renovar.')
@@ -2882,7 +2889,7 @@ class App(tk.Tk):
         self.auto_trade_signature=sig;r=self.auto_trade_row
         total=sum(n*raw for u,q,n,raw,c,t,oid,source in data if raw is not None)/10000
         qty=sum(x[2] for x in data);unknown=sum(x[2] for x in data if x[3] is None)
-        tree=self.auto_purchase_tree;tree.delete(*tree.get_children())
+        tree=self.auto_purchase_tree;tree.clear_rows()
         for i,(u,q,n,raw,c,t,oid,source) in enumerate(data):
             link=('Oferta '+oid) if raw is not None else ('Aba aberta / sem preço')
             tree.insert('','end',values=(datetime.fromtimestamp(t).strftime('%H:%M:%S'),display_name(u,self.names),QUALITY_LABELS.get(q,q),CITY_LABEL.get(c,c),money(n),money(raw/10000,2) if raw is not None else '—',money(n*raw/10000,2) if raw is not None else '—',link),tags=('odd' if i%2 else 'even',))
@@ -2913,7 +2920,7 @@ class App(tk.Tk):
             self.auto_chest_busy=False
             if gen!=self.auto_chest_generation or srv!=self.cfg['servidor']:continue
             if kind=='error':self.chest_note.set('Não foi possível comparar: '+value[:150]);self.auto_chest_stamp=None;continue
-            self.chest_tree.delete(*self.chest_tree.get_children())
+            self.chest_tree.clear_rows()
             self.chest_details.clear();self.chest_summary.set(f'{len(value)} linhas de itens  |  {money(sum(r[1] for r in value))} unidades  |  {sum(r[2][2]!="—" for r in value)} com destino ou referência')
             for i,(_,n,row,info) in enumerate(value):
                 iid=self.chest_tree.insert('','end',values=row,tags=('odd' if i%2 else 'even',));self.chest_details[iid]=info
@@ -3068,9 +3075,12 @@ class App(tk.Tk):
                 self.header.create_line(x+3,yy,x+w-3,yy,fill=color)
             self.header.create_line(x+3,5,x+w-3,5,fill='#fff0cb');self.header.create_line(x+3,33,x+w-3,33,fill='#3d3029')
             self.header.create_text(x+7,19,text=label,anchor='w',fill='#382719',font=(UI_FONT,10,'bold'))
+            active=k in self.sheet.rules
+            self.header.create_rectangle(x+w-58,8,x+w-27,30,fill='#205541' if active else '#fff0cb',outline='#735839')
+            self.header.create_text(x+w-42,19,text=self.sheet.mark(k),fill='white' if active else '#493525',font=(UI_FONT,11,'bold'))
             if k!='uid':
                 self.header.create_rectangle(x+w-23,9,x+w-5,29,fill='#e8cc9a',outline='#9d8059');self.header.create_text(x+w-14,19,text='−',fill='#493525',font=(UI_FONT,12,'bold'))
-            else:self.header.create_text(x+w-14,19,text='▾',fill='#493525',font=(UI_FONT,11,'bold'))
+            else:self.header.create_text(x+w-14,19,text='≡',fill='#493525',font=(UI_FONT,11,'bold'))
             x+=w
         self.header.configure(scrollregion=(0,0,self.total_width,38))
     def set_hidden_columns(self,hidden):
@@ -3098,6 +3108,10 @@ class App(tk.Tk):
             if edge<=x<edge+w:
                 if getattr(event,'num',1)==3 or key=='uid' and x>=edge+w-26:self.open_column_menu(event)
                 elif x>=edge+w-26:self.toggle_column(key)
+                else:
+                    self.hide_tip()
+                    self.sheet.popup(self,key,dict((k,l) for k,l,_ in self.all_cols)[key],self.sheet_rows,
+                                     event.x_root,self.header.winfo_rooty()+38,self.sheet_changed)
                 break
             edge+=w
     def hide_tip(self):
@@ -3115,7 +3129,7 @@ class App(tk.Tk):
             xx,yy=event.x_root,event.y_root
             self.tip_job=self.after(350,lambda:self.show_tip(key,xx,yy))
     def show_tip(self,key,x,y):
-        self.tip_job=None;self.tip=tk.Toplevel(self);self.tip.wm_overrideredirect(True);self.tip.wm_geometry(f'+{max(0,min(x+10,self.winfo_screenwidth()-370))}+{max(0,min(y+20,self.winfo_screenheight()-150))}');tk.Label(self.tip,text=self.headers.get(key,'')+'\n\nBotão −: ocultar coluna. Menu Colunas: mostrar novamente.' if key!='uid' else self.headers.get(key,'')+'\n\n▾: escolher colunas visíveis.',bg='#f5dfb9',fg='#382719',relief='solid',borderwidth=1,wraplength=335,justify='left',padx=10,pady=8).pack()
+        self.tip_job=None;self.tip=tk.Toplevel(self);self.tip.wm_overrideredirect(True);self.tip.wm_geometry(f'+{max(0,min(x+10,self.winfo_screenwidth()-370))}+{max(0,min(y+20,self.winfo_screenheight()-150))}');tk.Label(self.tip,text=self.headers.get(key,'')+'\n\nClique no título para filtrar ou ordenar. − oculta a coluna. Clique direito para mostrar colunas.' if key!='uid' else self.headers.get(key,'')+'\n\nClique no título para filtrar. ≡ escolhe colunas visíveis.',bg='#f5dfb9',fg='#382719',relief='solid',borderwidth=1,wraplength=335,justify='left',padx=10,pady=8).pack()
     def page_count(self):return max(1,math.ceil(len(self.filtered)/PAGE_SIZE))
     def go_page(self,n):self.page_index=max(0,min(n,self.page_count()-1));self.render_page()
     def jump_page(self):
@@ -3202,6 +3216,41 @@ class App(tk.Tk):
             # Apenas a letra, sem imagens de capas ou brasões.
         c=citylist[0];text=CITY_LABEL.get(c,c)+(f'  +{len(citylist)-1} cidade(s)' if multi else '')
         self.table.create_text(x+8 if multi else x+43,y+19 if multi else y,text=text,anchor='w',fill='#47311f',font=(UI_FONT,9 if multi else 10))
+    def sheet_cell(self,r,k,status):
+        obs=observed_quote_for_row(r,getattr(self,'last_prices',{})) if k in ('raw_quote','raw_age','raw_source') else {}
+        v=('Captura AMA' if str(obs.get('source','')).startswith(LOCAL_SOURCE) else obs.get('source')) if k=='raw_source' else obs.get('price') if k=='raw_quote' else quote_age(obs.get('stamp')) if k=='raw_age' and obs else None if k=='raw_age' else quote_age(r.get('stamp')) if k=='age' and r.get('price') is not None else family_label(r['cat']) if k=='cat' else (r['profit']-self.previous[r['key']] if r['profit'] is not None and r['key'] in self.previous and self.previous[r['key']] is not None else None) if k=='delta' else status if k=='status' else QUALITY_LABELS.get(r.get('quality',1),'—') if k=='quality' else risk_label(r) if k=='risk' else r.get(k)
+        number=isinstance(v,(int,float));txt='—' if v is None or v=='' else (f'{v:,.1f}' if k in ('roi','spf','volume','profit','cost','delta') else f'{v:,.0f}').replace(',','_').replace('.',',').replace('_','.') if number else str(v)
+        return obs,v,number,txt
+
+    def sheet_labels(self,r,k):
+        if k=='uid':return (display_name(r['uid'],self.names),)
+        if k in ('buycities','prodcities','dest'):
+            cities=(r.get(k),) if k=='dest' else r.get(k) or ()
+            if k=='prodcities' and cities and r.get('city'):
+                cities=(r['city'],*cities)
+            return tuple(dict.fromkeys(CITY_LABEL.get(c,c) for c in cities if c)) or (EMPTY,)
+        if k=='op':
+            op=r['op']
+            if op not in ('Revenda','Cotação','Sem dados'):
+                op+=' • '+('com foco' if r.get('final_focus') else 'sem foco final')
+            return (op,)
+        text=self.sheet_cell(r,k,result_label(r) if k=='status' else None)[3]
+        return (EMPTY if text=='—' else text,)
+
+    def reset_sheet_order(self,*args):
+        if self.sort.get()=='Cabeçalho':return
+        if self.sheet.order:
+            self.sheet.order=None
+            self.draw_header()
+
+    def reset_sheet(self):
+        self.sheet.reset()
+        self.sheet_changed()
+
+    def sheet_changed(self):
+        self.draw_header()
+        self.refresh()
+
     def render_page(self):
         self.cancel_quantity()
         self.table.delete('all');self.image_slots={};self.current_icons=set();self.selected_index=None;self.visible=self.filtered[self.page_index*PAGE_SIZE:(self.page_index+1)*PAGE_SIZE];self.table.yview_moveto(0)
@@ -3221,9 +3270,7 @@ class App(tk.Tk):
                         self.table.create_oval(x+8,mid-11,x+30,mid+11,fill='#c38a24' if has else '#73675a',outline='');self.table.create_text(x+19,mid,text='ϟ' if has else '−',fill='white',font=(UI_FONT,13,'bold'))
                     self.table.create_text(x+36,mid,text=op+(' *' if up and not has else ''),width=w-38,anchor='w',font=(UI_FONT,9),fill='#493525')
                 else:
-                    obs=observed_quote_for_row(r,getattr(self,'last_prices',{})) if k in ('raw_quote','raw_age','raw_source') else {}
-                    v=('Captura AMA' if str(obs.get('source','')).startswith(LOCAL_SOURCE) else obs.get('source')) if k=='raw_source' else obs.get('price') if k=='raw_quote' else quote_age(obs.get('stamp')) if k=='raw_age' and obs else None if k=='raw_age' else quote_age(r.get('stamp')) if k=='age' and r.get('price') is not None else family_label(r['cat']) if k=='cat' else (r['profit']-self.previous[r['key']] if r['profit'] is not None and r['key'] in self.previous and self.previous[r['key']] is not None else None) if k=='delta' else status if k=='status' else QUALITY_LABELS.get(r.get('quality',1),'—') if k=='quality' else risk_label(r) if k=='risk' else r.get(k)
-                    number=isinstance(v,(int,float));txt='—' if v is None or v=='' else (f'{v:,.1f}' if k in ('roi','spf','volume','profit','cost','delta') else f'{v:,.0f}').replace(',','_').replace('.',',').replace('_','.') if number else str(v)
+                    obs,v,number,txt=self.sheet_cell(r,k,status)
                     color=('#3d6428' if status=='Lucro' else '#922e27' if status=='Prejuízo' else '#805720') if k=='status' else '#3d6428' if k in ('profit','total','roi','spf','delta') and number and v>0 else '#922e27' if k in ('profit','total','roi','spf','delta') and number and v<0 else '#47311f'
                     if k=='risk' and v=='Preço excluído':color='#922e27'
                     if k in ('raw_quote','raw_age','raw_source') and str(obs.get('source','')).startswith(LOCAL_SOURCE) and recent(obs.get('stamp'),5/60):color='#3d6428'
@@ -3281,14 +3328,14 @@ class App(tk.Tk):
         w=ttk.Entry(group,textvariable=self.bonus_percent,width=12);w.grid(row=1,column=1,sticky='w',padx=8);self.config_tip(w,'bonus_percent')
         ttk.Button(group,text='Adicionar / alterar',command=self.set_bonus).grid(row=1,column=2,padx=8)
         ttk.Button(group,text='Novo',command=self.new_bonus).grid(row=1,column=3,padx=4)
-        self.bonus_table=ttk.Treeview(page,columns=('group','category','value'),show='headings',height=5,selectmode='browse')
+        self.bonus_table=FilterTable(page,columns=('group','category','value'),show='headings',height=5,selectmode='browse')
         for key,label,width in [('group','Grupo',220),('category','Categoria',260),('value','Bônus de produção',150)]:self.bonus_table.heading(key,text=label);self.bonus_table.column(key,width=width,anchor='w')
+        self.bonus_table.enable_filters()
         self.bonus_table.pack(fill='x',pady=12);self.bonus_table.bind('<<TreeviewSelect>>',self.edit_bonus);self.render_bonuses()
         actions=ttk.Frame(page);actions.pack(fill='x');ttk.Button(actions,text='Remover selecionado',command=self.remove_bonus).pack(side='left');ttk.Button(actions,text='Limpar bônus',command=self.clear_bonuses).pack(side='left',padx=8);ttk.Button(actions,text='Salvar bônus',command=self.save_bonuses).pack(side='left',padx=8)
         ttk.Label(page,text='Normalmente há dois bônus por servidor, de 10% ou 20%. Confira os bônus atuais no jogo.\nOs valores são manuais; ao trocar o dia ou servidor, atualize esta lista.\nApós salvar, clique em Atualizar mercado.',wraplength=950).pack(anchor='w',pady=12)
     def render_bonuses(self):
-        children=self.bonus_table.get_children()
-        if children:self.bonus_table.delete(*children)
+        self.bonus_table.clear_rows()
         for k,v in self.daily_values.items():self.bonus_table.insert('','end',iid=k,values=(family_group(k),family_label(k),f'{v:g}%'))
     def set_bonus(self):
         try:
@@ -3486,10 +3533,10 @@ class App(tk.Tk):
     def refresh(self,keep_page=False):
         self.refresh_job=None
         if not hasattr(self,'table'):return
-        q=norm_text(self.search.get());kind=self.kind.get();cat=self.cat.get();status=self.result_filter.get();sort=self.sort.get();enc=self.enchant_filter.get();base=self.depth_filter.get();group=self.group_filter;quality_filter=self.quality_filter.get()
+        q=norm_text(self.search.get());kind=self.kind.get();cat=self.cat.get();status=self.result_filter.get();sort=self.sort.get() if self.sheet.order or self.sort.get()!='Cabeçalho' else 'Lucro lote';enc=self.enchant_filter.get();base=self.depth_filter.get();group=self.group_filter;quality_filter=self.quality_filter.get()
         if self._name_cache_owner is not self.names:self._name_cache.clear();self._name_cache_owner=self.names
         labels=self._name_cache
-        key={'Lucro lote':'total','Lucro unitário':'profit','ROI':'roi','Prata/foco':'spf','Volume':'volume','Nome':'uid'}[sort]
+        key={'Cabeçalho':'total','Lucro lote':'total','Lucro unitário':'profit','ROI':'roi','Prata/foco':'spf','Volume':'volume','Nome':'uid'}[sort]
         rows=[]
         for r in self.rows:
             if kind!='Todas' and not r['op'].startswith(kind):continue
@@ -3505,8 +3552,23 @@ class App(tk.Tk):
                 if uid not in labels:labels[uid]=norm_text(display_name(uid,self.names))
                 if q and q not in norm_text(' '.join([uid,labels[uid],r['city'],r['dest'],family_label(r['cat']),*r['buycities'],*r['prodcities']])):continue
             rows.append(r)
-        if sort=='Nome':rows.sort(key=lambda r:labels[r['uid']])
+        self.sheet_rows=rows
+        rows=self.sheet.apply(rows)
+        if self.sheet.order:rows=self.sheet.sort(rows)
+        elif sort=='Nome':rows.sort(key=lambda r:labels[r['uid']])
         else:rows.sort(key=lambda r:r.get(key) if r.get(key) is not None else -math.inf,reverse=True)
+        titles={key:title for key,title,_ in self.all_cols}
+        names=[titles[k] for k in self.sheet.rules]
+        parts=[]
+        if names:parts.append(f'{len(rows)} de {len(self.sheet_rows)} • Filtros: '+', '.join(names))
+        if self.sheet.order:
+            k,desc=self.sheet.order
+            parts.append('Ordenação: '+titles[k]+(' ↓' if desc else ' ↑'))
+        if self.sheet.order:
+            if self.sort.get()!='Cabeçalho':self.sort.set('Cabeçalho')
+        elif self.sort.get()=='Cabeçalho':self.sort.set('Lucro lote')
+        self.sheet_status.set('   |   '.join(parts) or 'Clique no título para filtrar ou ordenar. O fundo verde indica filtro ativo.')
+        self.clear_sheet_button.configure(state='normal' if parts else 'disabled')
         offset=self.table.yview()[0] if keep_page else 0;self.filtered=rows;self.page_index=min(self.page_index,self.page_count()-1) if keep_page else 0;self.render_page();self.table.yview_moveto(offset)
         if not self.running:self.status.set(f"{len(rows):,} resultados filtrados • {sum(r.get('depth_report') is not None for r in rows)} com ofertas observadas • Demais resultados são estimativas ou sem dados.".replace(',','.'))
     def cell_at(self,event):
@@ -3550,6 +3612,9 @@ class App(tk.Tk):
             self.cancel_quantity();self.change_quantity(r,q);return 'break'
         entry.bind('<Return>',commit);entry.bind('<Escape>',lambda e:self.cancel_quantity());entry.bind('<FocusOut>',lambda e:self.cancel_quantity())
     def redraw_quantity(self):
+        if self.sheet.rules or self.sheet.order:
+            self.refresh(True)
+            return
         offset=self.table.yview()[0];self.render_page();self.table.yview_moveto(offset)
     def change_quantity(self,r,q,validate=False):
         if self.running or self.local_running or getattr(self,'depth_running',False):return
@@ -3609,9 +3674,9 @@ class App(tk.Tk):
             t=tk.Text(wrap,wrap='word',padx=12,pady=12,font=(UI_FONT,10),bg='#f4dfbd',fg='#392719',selectbackground='#776127',selectforeground='#fff2cb',relief='flat',borderwidth=0);scroll=ttk.Scrollbar(wrap,command=t.yview);scroll.pack(side='right',fill='y');t.pack(fill='both',expand=True);t.configure(yscrollcommand=scroll.set);t.insert('end',content);t.configure(state='disabled');return t
         def table(parent,cols,widths,height=8):
             wrap=ttk.Frame(parent,style='DetailPaper.TFrame');wrap.pack(fill='both',expand=True,pady=5)
-            t=ttk.Treeview(wrap,columns=cols,show='headings',height=height);sy=ttk.Scrollbar(wrap,command=t.yview);sy.pack(side='right',fill='y');sx=ttk.Scrollbar(wrap,orient='horizontal',command=t.xview);sx.pack(side='bottom',fill='x');t.pack(fill='both',expand=True);t.configure(yscrollcommand=sy.set,xscrollcommand=sx.set)
+            t=FilterTable(wrap,columns=cols,show='headings',height=height);sy=ttk.Scrollbar(wrap,command=t.yview);sy.pack(side='right',fill='y');sx=ttk.Scrollbar(wrap,orient='horizontal',command=t.xview);sx.pack(side='bottom',fill='x');t.pack(fill='both',expand=True);t.configure(yscrollcommand=sy.set,xscrollcommand=sx.set)
             for name,w in zip(cols,widths):t.heading(name,text=name);t.column(name,width=w,minwidth=70,anchor='w' if name in ('Cidade','Material','Compra em') else 'e')
-            t.tag_configure('odd',background='#f0d8b2');t.tag_configure('even',background='#e4c49c');return t
+            t.tag_configure('odd',background='#f0d8b2');t.tag_configure('even',background='#e4c49c');t.enable_filters();return t
         general=panel('Visão geral')
         metrics=tk.Frame(general,bg='#ecd0a9');metrics.pack(fill='x',pady=(0,8))
         for i,(title,value,fg) in enumerate([('RESULTADO',label,color),('LUCRO DO LOTE',money(r.get('total')),'#3d6428' if (r.get('total') or 0)>0 else '#922e27' if (r.get('total') or 0)<0 else '#54351d'),('CAPITAL NECESSÁRIO',money(r.get('capital')),'#54351d'),('RETORNO (ROI)',money(r.get('roi'),1)+('%' if r.get('roi') is not None else ''),'#54351d')]):
@@ -3650,7 +3715,11 @@ class App(tk.Tk):
         citydata={}
         def current_uid():return ids[labels.index(itemv.get())]
         def show_city(event=None):
-            sel=ct.selection();c=sel[0] if sel else CITIES[0];data=citydata.get(c,{})
+            sel=ct.selection()
+            if not sel:
+                selected.configure(text='Selecione uma cidade visível para consultar as fontes.')
+                return
+            c=sel[0];data=citydata.get(c,{})
             lines=[CITY_LABEL.get(c,c)+' — comparação das fontes (UTC)']
             for f,title in [('sell_price_min','Anúncio'),('buy_price_max','Compra'),('history','Histórico')]:
                 v=data.get(f,{})
@@ -3661,7 +3730,7 @@ class App(tk.Tk):
             if len(lines)==1:lines.append('Nenhum registro real disponível nesta cidade para a qualidade selecionada.')
             selected.configure(text='\n'.join(lines))
         def update_city(event=None):
-            prior=ct.selection();ct.delete(*ct.get_children());citydata.clear()
+            prior=ct.selection();ct.clear_rows();citydata.clear()
             try:citydata.update(city_comparison(cfg,current_uid(),qualities.index(qualv.get())+1,getattr(self,'last_prices',{})))
             except Exception as ex:selected.configure(text='Não foi possível ler o banco local: '+str(ex));return
             def val(d):return money(d.get('price'),2 if d.get('price') and d['price']%1 else 0)
