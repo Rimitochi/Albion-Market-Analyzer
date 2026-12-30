@@ -102,3 +102,31 @@ o jogo. O AMA não garante que ferramentas de terceiros sejam aprovadas.
   de tela antes de ativá-las. Nenhuma consulta comprova que um baú esteja
   disponível naquele momento. O catálogo é de características estáticas.
 
+
+
+## Fama • sessões
+
+Abra **Fama • sessões** na barra lateral. Escolha o nome exato do personagem,
+o servidor (por padrão o do mercado), a categoria principal e um rótulo livre
+para a atividade (Avalon, masmorra, mundo aberto, etc.).
+
+- **API pública:** ao iniciar, o AMA consulta o perfil público Gameinfo do
+  Albion e guarda a linha de base. A cada dois minutos consulta novamente em
+  segundo plano. A diferença dos contadores mostra a fama observada em PvE,
+  Avalon (subconjunto de PvE), coleta, craft/refino, pesca, plantação/criação e
+  abates PvP, quando cada contador está disponível. Fama/hora refere-se à
+  categoria escolhida e ao tempo de sessão. Nenhum subtotal é somado ao total.
+- O Gameinfo é a interface usada pelo site do jogo, sem garantia de atualização
+  imediata, estabilidade ou cobertura. Pode retornar dados antigos, inclusive
+  ganhos anteriores ao início da sessão, ou não refletir ganhos recentes.
+  Confira a atualização informada pelo perfil, aguarde e consulte antes de
+  encerrar. Campos ausentes e contadores que diminuem nunca geram ganhos.
+  Sessões API não são uma medição em tempo real nem de créditos de combate.
+- **Manual:** sem acesso à API, inicie a sessão e some a fama recebida conforme
+  aparece no jogo. Não é possível misturar manual e API na mesma sessão.
+- O histórico local é salvo a cada lançamento/consulta em `fama_v1.sqlite3`
+  (na pasta de dados do AMA). O atualizador inclui esse banco no backup. Fechar
+  a janela de fama não encerra a sessão; fechar o AMA encerra com a última
+  leitura salva. Em encerramento inesperado, a linha fica como "Não encerrada",
+  com a duração até a última leitura. Não há leitura de memória, captura
+  adicional de pacotes, nem comandos enviados ao jogo para este módulo.

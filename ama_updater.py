@@ -24,6 +24,7 @@ USER_AGENT="AlbionMarketAnalyzer/"+".".join(map(str,APP_VERSION))
 RELEASE_HOSTS={"github.com","release-assets.githubusercontent.com","objects.githubusercontent.com","github-releases.githubusercontent.com"}
 APP_ID="{A8F5E897-2013-4C41-8C67-8C3120D8C2AC}"
 BACKUP_NAMES=("mercado_v47.sqlite3","config_v2.json","historico_v2.json")
+BACKUP_DATABASES=(BACKUP_NAMES[0],"fama_v1.sqlite3")
 
 class UpdateError(RuntimeError): pass
 
@@ -161,8 +162,9 @@ def backup_user_data(root):
     root=Path(root);base=root/"backups";base.mkdir(parents=True,exist_ok=True)
     folder=Path(tempfile.mkdtemp(prefix=time.strftime("pre-update-%Y%m%d-%H%M%S-"),dir=base))
     try:
-        db=root/BACKUP_NAMES[0]
-        if db.is_file():
+        for name in BACKUP_DATABASES:
+            db=root/name
+            if not db.is_file():continue
             # URI codificada por pathlib, compatível com espaços e Unicode.
             start=time.monotonic()
             def deadline(status,remaining,total):

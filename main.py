@@ -2912,6 +2912,8 @@ class App(tk.Tk):
         self.ledger=History(self,api,side)
         from painel_avalon import AvalonPanel
         self.avalon_panel=AvalonPanel(self,side,ROOT)
+        from painel_fama import FamePanel
+        self.fame_panel=FamePanel(self,side,ROOT)
         self.build_auto_chest(side);self.build_system_diagnostics(side);self.update_panel=UpdatePanel(self,side,ROOT);self.build_settings();self.build_daily_tab(None);self.show_page('Mercado');self.render_page();self.after(100,self.poll);self.after(100,self.poll_icons);self.after(150,self.restore_snapshot)
         if self.unknown_bonuses:self.after(200,lambda:messagebox.showwarning('Bônus antigos','Categorias antigas não reconhecidas: '+', '.join(self.unknown_bonuses)))
     def build_auto_chest(self,side):
@@ -3154,6 +3156,7 @@ class App(tk.Tk):
             if self.update_panel.on_close():return
             self.update_panel.cancel.set()
         if hasattr(self,'avalon_panel'):self.avalon_panel.shutdown()
+        if hasattr(self,'fame_panel'):self.fame_panel.shutdown()
         self.capture.stop();_CANCEL.set();self.icon_pool.shutdown(wait=False,cancel_futures=True);self.destroy()
     def confirm_capture(self):
         city=self.capture_city.get();self.capture.set_context(self.cfg['servidor'],city if city in CITIES else None);self.capture.start()
