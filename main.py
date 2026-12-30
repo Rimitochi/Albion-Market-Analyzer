@@ -1101,7 +1101,7 @@ class AMAActionTracker:
     Experimental: modern documented field shapes; never auto-guess unknown fields.
     """
     def __init__(self):
-        self.context=None;self.session=None;self.session_server=None;self.targets={};self.rev=0;self.chest_state='Abra um baú no jogo após confirmar a cidade.';self.purchase_state='Abra os detalhes de uma operação.';self.reset(None)
+        self.context=None;self.session=None;self.session_server=None;self.targets={};self.rev=0;self.chest_state='Abra um baú no jogo após confirmar a cidade.';self.purchase_state='Aguardando compra confirmada.';self.background_session='capture-'+__import__('uuid').uuid4().hex;self.reset(None)
     def reset(self,context):
         if context and getattr(self,'session_server',None) not in (None,context[0]):self.session=None;self.targets={}
         self.context=context;self.orders={};self.pending={};self.uncertain_flows=set();self.opened={};self.seen={};self.item_buffer={};self.attach_buffer={};self.candidate_chest=None;self.rev+=1
@@ -1110,7 +1110,7 @@ class AMAActionTracker:
     def track(self,session,targets,server=None,session_meta=None):
         if not session and self.session:self.last_purchase=self.purchase_state
         self.session_meta=session_meta
-        self.session=session;self.session_server=server or (self.context[0] if self.context else None);self.targets=dict(targets);self.uncertain_flows.update(self.pending);self.pending.clear();self.purchase_state='Aguardando compra própria confirmada.' if session else 'Acompanhamento encerrado.';self.rev+=1
+        self.session=session;self.session_server=server or (self.context[0] if self.context else None);self.targets=dict(targets);self.purchase_state='Aguardando compra própria confirmada.';self.rev+=1
     def offer(self,flow,e,now):
         if not self.context:return
         self.offer_seen+=1
@@ -1130,7 +1130,7 @@ class AMAActionTracker:
                 self.uncertain_flows.add(flow);expired=True
             if keep:self.pending[flow]=keep
             else:self.pending.pop(flow,None)
-        if expired and self.session:self.purchase_status('Solicitação sem resposta no prazo; nenhuma compra registrada.')
+        if expired:self.purchase_status('Solicitação sem resposta no prazo; nenhuma compra registrada.')
     def find_purchase_offer(self,flow,fields,qty,now):
         # IDs are checked against actual locally observed sell offers, not guessed
         # from a fixed field position or the lowest public market price.
@@ -1139,7 +1139,7 @@ class AMAActionTracker:
         for oid in ids:
             offer=self.orders.get((flow,oid))
             if not offer:
-                with _CACHE_LOCK,db_session() as db:
+                with db_session() as db:
                     saved=db.execute("SELECT oid,uid,city,quality,side,price,amount,expiry,seen,city_source FROM ama_capture_orders WHERE server=? AND oid=? AND city=? AND side='offer'",(self.context[0],oid,self.context[1])).fetchone()
                 if saved:
                     raw=round(saved[5]*10000)
@@ -1150,18 +1150,17 @@ class AMAActionTracker:
         if not found:return None,None,'nenhum dos campos 0/2 corresponde a uma oferta observada',False
         oid,(row,raw,stamp)=next(iter(found.items()))
         field='/'.join(str(k) for k,v in zip((0,2),fields) if str(v)==oid)
-        if self.targets.get(row[1])!=row[3]:return None,oid,'oferta fora do item/qualidade da operação (campo '+field+')',True
         if not 0<=now-stamp<=120 or row[7]<=now or qty>row[6]:
-            return None,oid,'oferta reconhecida, mas cotação antiga, expirada ou quantidade insuficiente',False
+            return None,oid,'oferta reconhecida, mas cotação antiga, expirada ou quantidade insuficiente',True
         return (row,raw),oid,'ID exato no campo '+field,False
     def observe_purchase(self,flow,key,kind,rc,p,now):
-        if self.session_server not in (None,self.context[0]):return
         self.expire_purchases(now)
+        active=self.session if self.session_server in (None,self.context[0]) else None
         if kind=='request':
             a,qty,b=p.get(0),p.get(1),p.get(2)
             valid=ama_int(qty,1,2**31-1) and ama_int(a,0) and ama_int(b,0) and bool(a or b)
-            token=hashlib.sha256(repr((self.session,key)).encode()).hexdigest()
-            e=dict(started=now,session=self.session,context=self.context,token=token,fields=(a,b),qty=qty,oid=None,offer=None,target=None,reason='',ambiguous=False)
+            token=hashlib.sha256(repr((self.background_session,flow,key)).encode()).hexdigest()
+            e=dict(started=now,session=self.background_session,session_meta=None,context=self.context,token=token,fields=(a,b),qty=qty,oid=None,offer=None,target=None,reason='',ambiguous=False)
             entries=self.pending.setdefault(flow,[])
             if len(entries)>=100:
                 self.uncertain_flows.add(flow)
@@ -1169,15 +1168,16 @@ class AMAActionTracker:
             entries.append(e)
             if len(entries)>1 or flow in self.uncertain_flows:
                 for x in entries:x['ambiguous']=True
-            if not self.session:return
             if not valid:self.purchase_status('Solicitação de compra incompleta; não lançada.');return
             offer,oid,reason,blocked=self.find_purchase_offer(flow,(a,b),qty,now)
             e.update(offer=offer,oid=oid,reason=reason)
-            if offer:e['target']=(offer[0][1],offer[0][3])
-            elif not blocked and len(self.targets)==1:
+            if offer:
+                e['target']=(offer[0][1],offer[0][3])
+                if active and self.targets.get(e['target'][0])==e['target'][1]:e.update(session=active,session_meta=self.session_meta)
+            elif active and not blocked and len(self.targets)==1:
                 # User workflow: the corresponding item detail is open when buying.
                 # This is a contextual association, never proof of exact order/price.
-                e['target']=next(iter(self.targets.items()))
+                e['target']=next(iter(self.targets.items()));e.update(session=active,session_meta=self.session_meta)
             if not e['target']:
                 self.purchase_status('Compra sem vínculo seguro: '+reason+'.');return
             if e['ambiguous']:
@@ -1185,7 +1185,7 @@ class AMAActionTracker:
             self.purchase_status(('Oferta vinculada ('+reason+')' if offer else 'Item vinculado pela operação aberta; '+reason+'; preço não identificado')+'; aguardando resposta da compra.');return
         entries=self.pending.get(flow,[])
         if not entries:
-            if self.session:self.purchase_status('Resposta 83 sem solicitação correspondente no prazo; não lançada.')
+            self.purchase_status('Resposta 83 sem solicitação correspondente no prazo; não lançada.')
             return
         has_fields=any(i in p for i in (0,1,2))
         if has_fields:
@@ -1200,15 +1200,14 @@ class AMAActionTracker:
         if not entries:self.pending.pop(flow,None)
         if rc!=0:
             self.purchase_status(f'Compra recusada pelo servidor (retorno {rc}); não lançada.');return
-        if not e['target'] or not e['session'] or e['session']!=self.session or e['context']!=self.context:
+        if not e['target'] or not e['session'] or e['context']!=self.context:
             self.purchase_status('Resposta de sucesso sem vínculo seguro com a operação; não lançada.');return
         uid,q=e['target'];qty=p[1] if has_fields else e['qty']
-        if self.targets.get(uid)!=q:return
         if e['offer']:
             row,raw=e['offer'];oid=row[0];source='ID exato da oferta; preço observado; débito não observado'
         else:
             raw=None;oid=e['oid'] or '';source='item/qualidade pela aba aberta; preço não identificado'
-        ama_store_purchase(e['session'],e['token'],e['context'],uid,q,qty,raw,oid,now,source,getattr(self,'session_meta',None))
+        ama_store_purchase(e['session'],e['token'],e['context'],uid,q,qty,raw,oid,now,source,e['session_meta'])
         self.trade_revision=getattr(self,'trade_revision',0)+1
         self.purchase_status('Compra registrada automaticamente: '+('oferta local identificada.' if raw is not None else 'item vinculado à aba aberta; preço não identificado.'))
     def observe(self,flow,key,msg,now=None):
@@ -3209,7 +3208,7 @@ class App(tk.Tk):
     def build_auto_purchases(self,parent,r):
         self.begin_auto_trade(r);self.auto_purchase_status=tk.StringVar(value='Aguardando compra confirmada.');self.auto_purchase_total=tk.StringVar(value='');self.auto_purchase_profit=tk.StringVar(value='')
         ttk.Label(parent,text='Compras realizadas • histórico acumulado',style='DetailSection.TLabel').pack(anchor='w')
-        ttk.Label(parent,text='Compras registradas automaticamente enquanto os detalhes estiverem abertos. Preferência por ID exato da oferta; se houver um único item-alvo, usa a operação aberta como vínculo quando a resposta indicar sucesso. Preço não identificado fica em branco e impede calcular o lucro do lote. Não registra uma compra apenas por evento de inventário.',wraplength=1000).pack(fill='x',pady=4)
+        ttk.Label(parent,text='Compras confirmadas com ID exato da oferta são registradas mesmo fora dos detalhes; se houver um único item-alvo, usa a operação aberta como vínculo quando a resposta indicar sucesso. Preço não identificado fica em branco e impede calcular o lucro do lote. Não registra uma compra apenas por evento de inventário.',wraplength=1000).pack(fill='x',pady=4)
         ttk.Label(parent,textvariable=self.auto_purchase_status,wraplength=1000).pack(fill='x',pady=5)
         ttk.Label(parent,textvariable=self.auto_purchase_total,font=(UI_FONT,13,'bold'),wraplength=1000).pack(fill='x',pady=5)
         ttk.Label(parent,textvariable=self.auto_purchase_profit,wraplength=1000).pack(fill='x',pady=5)
@@ -3269,7 +3268,7 @@ class App(tk.Tk):
 
     def auto_tick(self,rev,revision,status,candidate):
         srv=self.cfg['servidor'];self._chest_candidate=candidate;self._chest_candidate_server=srv
-        if self.auto_page=='Histórico' and revision!=getattr(self,'ledger_revision',0) and not _CACHE_LOCK.locked():
+        if self.auto_page in ('Histórico','Vendas') and revision!=getattr(self,'ledger_revision',0) and not _CACHE_LOCK.locked():
             try:
                 self.ledger.refresh()
                 self.ledger_revision=revision
@@ -3503,7 +3502,7 @@ class App(tk.Tk):
             if ready and ready[1]==self.cfg['servidor']:
                 gen,srv,value=ready;self._chest_ready=None;self.auto_chest_queue.put(('view',gen,srv,value))
             else:self.auto_chest_refresh(True)
-        if name=='Histórico':
+        if name in ('Histórico','Vendas'):
             self.ledger.refresh()
             self.ledger_revision=getattr(self.capture.actions,'trade_revision',0)
         if name=='Detalhes' and self.auto_session:self.auto_purchase_refresh(True)

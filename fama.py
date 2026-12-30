@@ -1,5 +1,7 @@
 """Sessões de fama por personagem. Nenhuma leitura da memória ou ação no jogo."""
 from contextlib import closing
+from collections import Counter
+import unicodedata
 from copy import deepcopy
 from datetime import datetime, timezone
 import json
@@ -16,7 +18,7 @@ SERVERS = {"west": ("Americas", "https://gameinfo.albiononline.com/api/gameinfo"
            "europe": ("Europa", "https://gameinfo-ams.albiononline.com/api/gameinfo"),
            "east": ("Ásia", "https://gameinfo-sgp.albiononline.com/api/gameinfo")}
 # PvE/Avalon é subconjunto de PvE.Total; nunca somar ambos.
-METRICS = {"pve": "PvE • total", "avalon": "PvE • Avalon",
+METRICS = {"pve": "Combate / up (PvE)", "avalon": "PvE • Avalon",
            "gathering": "Coleta", "crafting": "Craft / refino",
            "fishing": "Pesca", "farming": "Plantação / criação",
            "pvp": "PvP • fama de abates"}
@@ -36,7 +38,7 @@ def lookup(data, path):
     for key in path:
         if not isinstance(data, dict):
             return None
-        data = data.get(key)
+        data = data.get(key, next((v for k,v in data.items() if isinstance(k,str) and k.casefold()==key.casefold()), None))
     return data
 
 
@@ -75,6 +77,16 @@ def profile_snapshot(payload, expected_id):
     if not isinstance(name, str) or not name.strip():
         raise ValueError("Perfil sem nome de personagem.")
     values = {k: nonnegative(lookup(payload, path)) for k, path in PATHS.items()}
+    # Some API responses use a numeric total directly, or Total alongside
+    # resource types. Never count resource subcategories twice.
+    stats=lookup(payload,("LifetimeStatistics",))
+    for key, paths in {"pve":(("PvE",),), "gathering":(("Gathering","Total"),("Gathering","All"),("Gathering",)),
+                       "crafting":(("Crafting",),), "fishing":(("Fishing","Total"),("Fishing",)),
+                       "farming":(("Farming","Total"),("Farming",))}.items():
+        if values[key] is None:
+            for path in paths:
+                val=nonnegative(lookup(stats,path))
+                if val is not None:values[key]=val;break
     if all(v is None for v in values.values()):
         raise ValueError("A API não retornou contadores de fama utilizáveis.")
     return {"id": expected_id, "name": name, "values": values,
@@ -120,19 +132,21 @@ class ProfileAPI:
         return profile_snapshot(self._json(server, "/players/" + player_id), player_id)
 
 
-def new_session(server, name, metric, activity, snapshot=None, now=None):
+def new_session(server, name, metric, activity, snapshot=None, now=None, multi=False, mode=None):
     now = time.time() if now is None else now
     name = name.strip()
     if server not in SERVERS or metric not in METRICS or not name or len(name) > 80:
         raise ValueError("Confira o personagem, servidor e categoria.")
-    mode = "api" if snapshot else "manual"
+    mode = "api" if snapshot else (mode or "manual")
+    if mode not in ("api","manual","ocr"):raise ValueError("Fonte inválida.")
     base = {k: None for k in METRICS}
     if snapshot:
         base = dict(snapshot["values"])
-        if base.get(metric) is None:
+        if base.get(metric) is None and not multi:
             raise ValueError("A API não informou a fama da categoria escolhida. Selecione outra ou use o modo manual.")
         name = snapshot["name"]
     else:
+        if multi:base={k:0 for k in METRICS}
         base[metric] = 0
         if metric == "avalon":
             base["pve"] = 0  # apenas a parcela PvE de Avalon registrada manualmente
@@ -142,7 +156,7 @@ def new_session(server, name, metric, activity, snapshot=None, now=None):
             "start": now, "last": now, "end": None, "state": "active",
             "baseline": base, "latest": dict(base),
             "stamp": snapshot["stamp"] if snapshot else None,
-            "last_note": "", "samples": 1 if snapshot else 0}
+            "last_note": "", "multi": bool(multi), "samples": 1 if snapshot else 0}
 
 
 def observe(session, snapshot, now=None):
@@ -162,6 +176,8 @@ def observe(session, snapshot, now=None):
         old = session["latest"].get(key)
         value = snapshot["values"].get(key)
         if old is None:
+            if session.get("multi") and value is not None:
+                new["baseline"][key]=value;new["latest"][key]=value
             continue
         if value is None:
             missing += 1
@@ -183,14 +199,15 @@ def observe(session, snapshot, now=None):
     return new
 
 
-def add_manual(session, amount, now=None):
-    if session["state"] != "active" or session["mode"] != "manual":
+def add_manual(session, amount, now=None, metric=None):
+    if session["state"] != "active" or session["mode"] not in ("manual","ocr"):
         raise ValueError("O lançamento manual só está disponível na sessão manual.")
     n = positive_input(amount)
     new = deepcopy(session)
-    key = session["metric"]
+    key = metric or session["metric"]
+    if key not in METRICS or (metric and not session.get("multi") and metric!=session["metric"]):raise ValueError("Categoria inválida.")
     for k in ({key, "pve"} if key == "avalon" else {key}):
-        total = nonnegative(new["latest"][k] + n)
+        total = nonnegative((new["latest"].get(k) or 0) + n)
         if total is None:
             raise ValueError("O total de fama excede o limite suportado.")
         new["latest"][k] = total
@@ -212,9 +229,9 @@ def duration(session, now=None):
     return max(0, end - session["start"])
 
 
-def hourly(session, now=None):
+def hourly(session, now=None, metric=None):
     seconds = duration(session, now)
-    result = gain(session)
+    result = gain(session,metric)
     return None if seconds < 60 or result is None else round(result * 3600 / seconds)
 
 
@@ -223,6 +240,95 @@ def finish(session, now=None):
     new["state"] = "finished"
     new["end"] = max(session["last"], time.time() if now is None else now)
     return new
+
+
+def visible_events(text, fallback=None):
+    """Recognize explicit +N fame notifications; no guesses from bare numbers."""
+    events=Counter()
+    for raw in str(text or '').splitlines():
+        line=''.join(c for c in unicodedata.normalize('NFKD',raw.casefold()) if not unicodedata.combining(c))
+        if not re.search(r'\b(?:fama|fame)\b',line):continue
+        # No totals/historical statistics; require a gain marker and exactly one number.
+        nums=re.findall(r'(?<![0-9.,])\+\s*([0-9]+(?:[., ][0-9]{3})*)(?![0-9.,])',line)
+        if len(nums)!=1:continue
+        n=nonnegative(int(re.sub(r'[., ]','',nums[0])))
+        if not n:continue
+        categories=set()
+        for k,pattern in {'gathering':r'colet|gather', 'pve':r'combate|pve|combat|monstro|mob',
+                          'crafting':r'craft|refin|fabric', 'fishing':r'pesc|fish',
+                          'farming':r'plant|farm|criacao', 'pvp':r'pvp|abate|kill'}.items():
+            if re.search(pattern,line):categories.add(k)
+        key=next(iter(categories)) if len(categories)==1 else fallback if not categories else None
+        if key in METRICS:events[key,n]+=1
+    return events
+
+
+def red_fame_events(image, lines, category):
+    """Visible red fame icon immediately between + and the primary amount.
+    The icon alone does not prove what activity produced fame: the user
+    chooses combat or collection. Other icons and parenthesized bonuses are
+    deliberately not counted.
+    """
+    out=Counter()
+    if category not in ("pve","gathering"):return out
+    rgb=image.convert('RGB')
+    for line in lines:
+        words=sorted(line.get('words',[]),key=lambda w:w.get('x',0))
+        if len(words)<2:continue
+        # Only the first marked gain on a line. No amounts inside parentheses.
+        if not re.fullmatch(r'\s*\+\s*',str(words[0].get('text',''))):continue
+        plus=words[0];num=None;m=None
+        for candidate in words[1:4]:
+            value=str(candidate.get('text','')).strip()
+            if '(' in value and not value[0].isdigit():break
+            m=re.match(r'^([0-9]+(?:[.,][0-9]{3})*)(?:$|[ (])',value)
+            if m:num=candidate;break
+        if num is None:continue
+        n=nonnegative(int(re.sub(r'[.,]','',m.group(1))))
+        if not n:continue
+        h=max(8.,float(num.get('h',0)));x0=float(plus['x'])+float(plus['w'])
+        x1=float(num['x']);gap=x1-x0
+        if not .30*h<=gap<=2.4*h:continue
+        y0=min(float(plus['y']),float(num['y']))-.20*h
+        y1=max(float(plus['y'])+float(plus['h']),float(num['y'])+h)+.20*h
+        box=(max(0,round(x0)),max(0,round(y0)),min(rgb.width,round(x1)),min(rgb.height,round(y1)))
+        if box[0]>=box[2] or box[1]>=box[3]:continue
+        pixels=list(rgb.crop(box).getdata())
+        red=sum(r>=135 and r>=g*1.55 and r>=b*1.38 and r-g>=55 for r,g,b in pixels)
+        if red>=max(6,len(pixels)*.13):out[category,n]+=1
+    return out
+
+
+class VisibleFame:
+    """Track notification occurrences; baseline the first frame & avoid repeats."""
+    def __init__(self):
+        self.previous=None
+        self.absent=Counter()
+    def reset(self):
+        self.previous=None;self.absent.clear()
+    def read(self,text,fallback=None,icons=None):
+        current=visible_events(text,fallback)
+        for key,n in (icons or {}).items():current[key]=max(current.get(key,0),n)
+        if self.previous is None:
+            self.previous=current;return Counter()
+        added=Counter()
+        for key,count in current.items():
+            if count>self.previous.get(key,0):added[key]=count-self.previous.get(key,0)
+            self.absent.pop(key,None)
+        for key,count in list(self.previous.items()):
+            if current.get(key,0)<count:
+                self.absent[key]+=1
+                if self.absent[key]<2:current[key]=count
+                else:self.absent.pop(key,None)
+        self.previous=current
+        return added
+
+
+def apply_visible(session,events,now=None):
+    current=session
+    for (metric,amount),count in events.items():
+        if count>0:current=add_manual(current,amount*count,now,metric)
+    return current
 
 
 class FameStore:

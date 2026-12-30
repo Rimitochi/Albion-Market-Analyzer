@@ -149,11 +149,13 @@ class AvalonAuto(unittest.TestCase):
                 p.apply_map_reading(vision.MapReading(image,None,'Novo-Mapa','Revisar'))
                 self.assertEqual(len(p.drafts.keys()),1)
                 p.review_draft()
-                self.assertEqual(p.capture_name,'Novo-Mapa')
-                self.assertIsNotNone(p.pending)
-                with patch('painel_avalon.simpledialog.askstring',return_value='Novo-Mapa'):
-                    p.save_capture()
+                self.assertEqual(p.review_name.get(),'Novo-Mapa')
+                p.review_save()
                 self.assertTrue(p.archive.has('novomapa'))
                 self.assertEqual(len(p.drafts.keys()),0)
+                keys=[p.drafts.add(image,'') for _ in range(3)]
+                p.review_list_refresh();p.review_tree.selection_set(*keys[:2]);p.review_choose()
+                with patch('painel_avalon.messagebox.askyesno',return_value=True):p.review_delete()
+                self.assertEqual(p.drafts.keys(),keys[2:])
             finally:
                 p.shutdown();root.destroy()

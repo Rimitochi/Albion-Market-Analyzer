@@ -3,12 +3,12 @@ from collections import deque
 from dataclasses import dataclass
 import re
 from math import ceil
-from PIL import Image, ImageOps
+from PIL import Image, ImageOps, ImageDraw, ImageChops
 import avalon as av
 
 # Retângulos relativos à área do cliente, não à resolução do monitor.
 # A faixa estreita exclui o tier, ícone e relógio da barra abaixo do minimapa.
-TITLE_REGIONS=((.838,.948,.940,.981),(.838,.951,.935,.977),(.79,.935,.986,.995))
+TITLE_REGIONS=((.838,.948,.940,.981),(.838,.951,.935,.977),(.79,.935,.986,.995),(.80,.943,.958,.989),(.825,.940,.957,.995))
 HEADER_REGION=(.237,.020,.370,.060)
 
 def crop_rel(image,box):
@@ -30,7 +30,7 @@ def enhance_title(image,variant=0):
     if variant==2:resized=resized.point(lambda x:0 if x<120 else 255)
     return resized
 
-def visible_map_bounds(image):
+def visible_map_bounds(image, preview=False):
     """Uma moldura losangular dourada de grande porte, com interior escuro.
 
     O minimapa pequeno nunca satisfaz as dimensões. Coordenadas correspondem ao
@@ -47,6 +47,7 @@ def visible_map_bounds(image):
                    and r-g<=85 and g-b<=90 for r,g,b in px)
     # Limita busca à parte central, fora do minimapa, HUD e cabeçalho.
     x0,x1=round(w*.10),round(w*.94);y0,y1=round(h*.11),round(h*.93)
+    if preview:x0,x1,y0,y1=0,w,0,h
     seen=bytearray(w*h);best=None
     for y in range(y0,y1):
         for x in range(x0,x1):
@@ -77,41 +78,63 @@ def visible_map_bounds(image):
             dark=sum(max(rgb)<145 and rgb[2]>=rgb[1]-6 and rgb[0]>=rgb[1]-9 for rgb in inner)/len(inner)
             if dark<.42:continue
             score=bw*bh
-            if best is None or score>best[0]:best=(score,a,c,b+1,d+1)
+            if best is None or score>best[0]:best=(score,a,c,b+1,d+1,points if preview else None)
     if best is None:return None
-    _,a,c,b,d=best
+    _,a,c,b,d,points=best
     # Margem de dois pixels na miniatura, para não cortar a borda.
-    return (max(0,int((a-2)*W/w)),max(0,int((c-2)*H/h)),
+    box=(max(0,int((a-2)*W/w)),max(0,int((c-2)*H/h)),
             min(W,ceil((b+2)*W/w)),min(H,ceil((d+2)*H/h)))
+    if not preview:return box
+    # Convex hull of the confirmed outer frame; only display is altered.
+    pts=sorted(set(points))
+    def cross(o,a,b):return (a[0]-o[0])*(b[1]-o[1])-(a[1]-o[1])*(b[0]-o[0])
+    lower=[];upper=[]
+    for pt in pts:
+        while len(lower)>=2 and cross(lower[-2],lower[-1],pt)<=0:lower.pop()
+        lower.append(pt)
+    for pt in reversed(pts):
+        while len(upper)>=2 and cross(upper[-2],upper[-1],pt)<=0:upper.pop()
+        upper.append(pt)
+    cx=(a+b)/2;cy=(c+d)/2
+    hull=[((cx+(x-cx)*1.025)*W/w-box[0],(cy+(y-cy)*1.025)*H/h-box[1]) for x,y in lower[:-1]+upper[:-1]]
+    return box,hull
 
 def trim_neutral_padding(image):
-    """Remove apenas faixas cinzas uniformes junto às bordas, sem tocar o arquivo."""
+    """Crop neutral/transparent padding from all four sides for display only."""
+    if 'A' in image.getbands():
+        alpha=image.getchannel('A');box=alpha.getbbox()
+        if box and box!=(0,0,*image.size):image=image.crop(box)
     w,h=image.size
-    probe=image.convert('RGB').resize((min(w,384),min(h,384)),Image.Resampling.BILINEAR)
+    # Analyse small previews; tolerate softly graduated or slightly compressed
+    # gray margins, not colored terrain. Match each side to its own edge profile.
+    probe=image.convert('RGB').resize((min(w,480),min(h,480)),Image.Resampling.BILINEAR)
     pw,ph=probe.size;pixels=probe.load()
+    def neutral(values):
+        return sum(max(v)-min(v)<=20 for v in values)>=len(values)*.97
     def uniform(values):
-        # Quase todos os pixels precisam ser neutros e da mesma luminosidade.
-        n=len(values)
-        if not n:return False
-        neutral=[(r+g+b)//3 for r,g,b in values if max(r,g,b)-min(r,g,b)<=12]
-        if len(neutral)<n*.98:return False
-        mid=sorted(neutral)[len(neutral)//2]
-        return sum(abs(v-mid)<=8 for v in neutral)>=n*.98
+        if not neutral(values):return False
+        levels=sorted(sum(v)//3 for v in values);med=levels[len(levels)//2]
+        return sum(abs(v-med)<=13 for v in levels)>=len(levels)*.97
     def count(n,scan,reverse=False):
+        indices=range(n-1,-1,-1) if reverse else range(n)
+        edge=scan(n-1 if reverse else 0)
+        if not neutral(edge):return 0
         k=0
-        for i in (range(n-1,-1,-1) if reverse else range(n)):
-            if not uniform(scan(i)):break
+        for i in indices:
+            v=scan(i)
+            matches=neutral(v) and sum(max(abs(a-b) for a,b in zip(x,y))<=15 for x,y in zip(v,edge))>=len(v)*.97
+            if not (uniform(v) or matches):break
             k+=1
-            if k>=n*.38:return 0
+            if k>=n*.75:return 0
         return k
     l=count(pw,lambda x:[pixels[x,y] for y in range(ph)])
     r=count(pw,lambda x:[pixels[x,y] for y in range(ph)],True)
     t=count(ph,lambda y:[pixels[x,y] for x in range(pw)])
     b=count(ph,lambda y:[pixels[x,y] for x in range(pw)],True)
     if not any((l,r,t,b)):return image
-    box=(max(0,round(l*w/pw)-1),max(0,round(t*h/ph)-1),
-         min(w,round((pw-r)*w/pw)+1),min(h,round((ph-b)*h/ph)+1))
-    if box[2]-box[0]<w*.40 or box[3]-box[1]<h*.40:return image
+    box=(max(0,round(l*w/pw)),max(0,round(t*h/ph)),
+         min(w,round((pw-r)*w/pw)),min(h,round((ph-b)*h/ph)))
+    if box[2]-box[0]<w*.15 or box[3]-box[1]<h*.15:return image
     return image.crop(box)
 
 def fit_layout(size,viewport,original=False):
@@ -256,11 +279,26 @@ def read_portal(image,cursor,records,read,current=None):
         if key:return key
     return None
 
+def screenshot_name(image,records,read,calibration=None):
+    """Suggest the exact visible map name below the minimap; never guess."""
+    for i,roi in enumerate(title_images(image,calibration)):
+        try:text=read(enhance_title(roi,i%3))
+        except RuntimeError:continue
+        key=title_exact(text,records)
+        if key:return records[key]['name']
+    return ''
+
 def preview_image(image):
     # Old full-screen captures are cropped for display only. A previously
     # cropped image cannot pass this large-frame detection with external margins.
-    box=visible_map_bounds(image)
-    if box:
-        image=image.crop(box)
+    found=visible_map_bounds(image,preview=True)
+    if found:
+        box,hull=found
+        image=image.crop(box).convert('RGBA')
+        if len(hull)>=3:
+            mask=Image.new('L',image.size)
+            ImageDraw.Draw(mask).polygon(hull,fill=255)
+            image.putalpha(ImageChops.multiply(image.getchannel('A'),mask))
+        return image
     return trim_neutral_padding(image)
 

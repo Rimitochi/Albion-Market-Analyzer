@@ -38,8 +38,26 @@ def weight_cell(row, column):
         return row['profit'] / w
 
 
+def reconcile_purchases(db):
+    """Repair missing mirrored purchases once; never overwrite manual corrections."""
+    marker="ama_finance_ready_2"
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name=?", (marker,)).fetchone():return
+    cols='server,uid,quality,city,qty,raw,seen,session,token,oid'
+    dest='ama_trades(kind,origin,'+cols+')'
+    with db:
+        db.execute('BEGIN IMMEDIATE')
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name=?", (marker,)).fetchone():return
+        db.execute(f"INSERT OR IGNORE INTO {dest} SELECT 'Compra',source,{cols} FROM ama_auto_purchases")
+        db.execute("DROP TRIGGER IF EXISTS ama_record_trade")
+        values=','.join('NEW.'+s for s in cols.split(','))
+        db.execute(f"""CREATE TRIGGER ama_record_trade AFTER INSERT ON ama_auto_purchases
+            BEGIN INSERT OR IGNORE INTO {dest} VALUES('Compra',NEW.source,{values}); END""")
+        db.execute("CREATE TABLE ama_finance_ready_2 (version INTEGER)")
+
+
 def setup(db):
     if db.execute("SELECT 1 FROM sqlite_master WHERE name='ama_finance_ready_1'").fetchone():
+        reconcile_purchases(db)
         return
     # All migration statements share a transaction, including backfill and marker.
     try:
@@ -76,6 +94,7 @@ def setup(db):
             WHERE q.ts IS NOT NULL AND q.price>0""")
         db.execute('CREATE INDEX IF NOT EXISTS ama_local_item_time ON ama_capture_history(server,uid,quality,seen)')
         db.execute('CREATE TABLE ama_finance_ready_1 (version INTEGER)')
+        db.execute('CREATE TABLE ama_finance_ready_2 (version INTEGER)')
         db.commit()
     except Exception:
         db.rollback()

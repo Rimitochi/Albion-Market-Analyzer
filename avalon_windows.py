@@ -79,6 +79,7 @@ def _ocr_input(image,path):
     factor=min(2,2400/max(gray.size))
     gray=gray.resize((max(1,int(gray.width*factor)),max(1,int(gray.height*factor))))
     ImageOps.autocontrast(gray).save(path)
+    return gray.width/image.width,gray.height/image.height
 
 # Keep the expensive WinRT engine alive only while the Avalon window is in use.
 _init,_operation=OCR_SCRIPT.split('$file = AwaitResult',1)
@@ -86,7 +87,18 @@ _operation=('$file = AwaitResult'+_operation).replace('$env:AMA_OCR_IMAGE','$pat
 _engine="""  $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
   if ($null -eq $engine) { throw 'AMA_OCR_NO_LANGUAGE' }
 """
-_operation=_operation.replace(_engine,'').replace('  $stream.Dispose()','  if ($null -ne $bitmap) { $bitmap.Dispose() }\n  $stream.Dispose()').replace('[Console]::Write($result.Text)',"return (($result.Lines | ForEach-Object { $_.Text }) -join [Environment]::NewLine)")
+_operation=_operation.replace(_engine,'').replace('  $stream.Dispose()','  if ($null -ne $bitmap) { $bitmap.Dispose() }\n  $stream.Dispose()').replace('[Console]::Write($result.Text)',r"""
+  $lines = @()
+  foreach ($line in $result.Lines) {
+    $words = @()
+    foreach ($word in $line.Words) {
+      $r = $word.BoundingRect
+      $words += @{text=$word.Text; x=$r.X; y=$r.Y; w=$r.Width; h=$r.Height}
+    }
+    $lines += @{text=$line.Text; words=$words}
+  }
+  return @{text=(($result.Lines | ForEach-Object { $_.Text }) -join [Environment]::NewLine); lines=$lines}
+""")
 SESSION_SCRIPT=_init+"""
 [Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false)
 """+_engine+"""
@@ -96,8 +108,8 @@ function ReadImage($path) {
 while ($null -ne ($line = [Console]::ReadLine())) {
   try {
     $path = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($line))
-    $text = ReadImage $path
-    [Console]::WriteLine((ConvertTo-Json -Compress -InputObject @{text=$text}))
+    $data = ReadImage $path
+    [Console]::WriteLine((ConvertTo-Json -Depth 7 -Compress -InputObject $data))
   } catch {
     [Console]::WriteLine((ConvertTo-Json -Compress -InputObject @{error='OCR indisponivel'}))
   }
@@ -129,6 +141,9 @@ class OCRSession:
         threading.Thread(target=reader,daemon=True).start()
 
     def read(self,image):
+        return self.read_details(image)["text"]
+
+    def read_details(self,image):
         if not IS_WINDOWS:raise RuntimeError('OCR disponível apenas no Windows.')
         with self.lock:
             if self.closed:raise RuntimeError('Sessão de OCR encerrada.')
@@ -138,14 +153,17 @@ class OCRSession:
                     self.close();raise RuntimeError('Sessão encerrada.')
                 with tempfile.TemporaryDirectory(prefix='ama-ocr-') as folder:
                     path=Path(folder)/'ocr.png'
-                    _ocr_input(image,path)
+                    sx,sy=_ocr_input(image,path)
                     self.process.stdin.write(base64.b64encode(str(path).encode('utf-8')).decode('ascii')+'\n')
                     self.process.stdin.flush()
                     result=self.results.get(timeout=20)
                     if result is None:raise RuntimeError('OCR sem resposta.')
                     data=json.loads(result)
                     if 'error' in data:raise RuntimeError('OCR indisponível.')
-                    return str(data.get('text') or '').strip()
+                    for line in data.get('lines',[]):
+                        for word in line.get('words',[]):
+                            for k,scale in (('x',sx),('w',sx),('y',sy),('h',sy)):word[k]=float(word[k])/scale
+                    return {'text':str(data.get('text') or '').strip(),'lines':data.get('lines',[])}
             except Exception as exc:
                 self.stop()
                 raise RuntimeError('OCR do Windows indisponível. Confira o idioma instalado.') from exc

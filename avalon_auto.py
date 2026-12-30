@@ -91,8 +91,10 @@ def plausible_unknown(text,records):
     result=[]
     for line in str(text).splitlines():
         name=line.strip().replace('–','-')
-        if re.fullmatch(r'[A-Za-z]{3,24}(?: *- *[A-Za-z]{2,24}){1,3}',name) and av.name_key(name) not in records:
-            result.append(name)
+        match=re.search(r'(?<![A-Za-z])[A-Za-z]{3,24}(?: *- *[A-Za-z]{2,24}){1,3}(?![A-Za-z])',name)
+        if match:
+            candidate=match.group()
+            if av.name_key(candidate) not in records:result.append(candidate)
     return result[0] if len(result)==1 else ''
 
 class Drafts:
@@ -113,6 +115,10 @@ class Drafts:
     def keys(self):
         return [p.stem for p in sorted(self.root.glob('*.json'),key=lambda p:p.stat().st_mtime)
                 if re.fullmatch('[a-f0-9]{32}',p.stem) and p.with_suffix('.png').is_file()]
+
+    def name(self,key):
+        _,info=self.paths(key)
+        return json.loads(info.read_text(encoding='utf-8')).get('name','')
 
     def load(self,key):
         img,info=self.paths(key)

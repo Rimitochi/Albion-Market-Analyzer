@@ -105,6 +105,39 @@ class FameTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             f.add_manual(self.start(), "200")
 
+    def test_separate_categories_api_and_manual(self):
+        s=f.new_session("west","Hero","pve","Dia",multi=True,now=1000)
+        s=f.add_manual(s,1000,now=1100,metric="pve")
+        s=f.add_manual(s,750,now=1200,metric="gathering")
+        self.assertEqual((f.gain(s,"pve"),f.gain(s,"gathering")),(1000,750))
+        p=profile();p["LifetimeStatistics"]["Gathering"]={"Total":1000}
+        a=f.new_session("west","Hero","pve","Dia",f.profile_snapshot(p,"player-id"),multi=True,now=1000)
+        p["LifetimeStatistics"]["Gathering"]={"Total":1500}
+        p["LifetimeStatistics"]["PvE"]["Total"]+=2000
+        a=f.observe(a,f.profile_snapshot(p,"player-id"),now=1200)
+        self.assertEqual((f.gain(a,"pve"),f.gain(a,"gathering")),(2000,500))
+
+    def test_visible_icon_only_counts_primary_not_bonuses(self):
+        from PIL import Image,ImageDraw
+        img=Image.new("RGB",(280,80),(45,55,80));ImageDraw.Draw(img).ellipse((23,24,39,40),fill=(222,43,36))
+        def word(text,x,w):return dict(text=text,x=x,y=24,w=w,h=16)
+        line=dict(words=[word("+",10,10),word("761,618",43,75),word("(350,169",123,65),word("253,872",190,65)])
+        icons=f.red_fame_events(img,[line],"pve")
+        self.assertEqual(icons,{("pve",761618):1})
+        self.assertFalse(f.red_fame_events(img,[line],None))
+        self.assertFalse(f.red_fame_events(Image.new("RGB",img.size,(40,170,200)),[line],"pve"))
+        tracker=f.VisibleFame();self.assertFalse(tracker.read("",None,{}))
+        event=tracker.read("",None,icons)
+        self.assertFalse(tracker.read("",None,icons))
+        s=f.new_session("west","Hero","pve","Dia",multi=True,mode="ocr",now=1000)
+        s=f.apply_visible(s,event,now=1100)
+        s=f.apply_visible(s,f.visible_events("+ 200 Fama de coleta"),now=1200)
+        self.assertEqual((f.gain(s,"pve"),f.gain(s,"gathering")),(761618,200))
+        self.assertFalse(f.visible_events("+ 50 prata / + 100"))
+        self.assertFalse(tracker.read("",None,{}));self.assertFalse(tracker.read("",None,icons))
+        tracker.read("",None,{});tracker.read("",None,{})
+        self.assertEqual(tracker.read("",None,icons),icons)
+
     def test_finished_session_is_frozen(self):
         s = f.finish(f.observe(self.start(), snap(120000), now=1600), now=2200)
         self.assertEqual(f.duration(s, 10000), 1200)

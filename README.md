@@ -98,10 +98,13 @@ o jogo. O AMA não garante que ferramentas de terceiros sejam aprovadas.
   Imagens de maior resolução útil são preservadas; data e contagem de capturas
   continuam registradas.
 - Nomes novos concordantes nas duas regiões entram no acervo; quando a leitura
-  é incerta ou falha, o recorte fica salvo localmente em **Revisar pendentes**
+  é incerta ou falha, o recorte fica salvo localmente em **Revisar prints**
   para evitar associar uma imagem ao mapa errado. A prévia centraliza as
-  imagens e remove apenas faixas cinzas uniformes da exibição, sem alterar
-  arquivos de referência.
+  imagens no fundo do programa, corta faixas cinzas e deixa transparente o exterior
+  da moldura identificada, sem alterar arquivos originais. O visualizador flutuante
+  tem exatamente o tamanho da imagem. Em Revisar prints, selecione um para
+  conferir, atribuir nome e salvar; Ctrl/Shift permitem selecionar vários e excluir
+  somente os pendentes, com confirmação.
 - As opções de captura de tela são desligadas ao fechar a janela Avalon.
   Ao reabrir o catálogo, as opções anteriores são restauradas. Consulte o suporte do jogo sobre a permissão para reconhecimento automático
   de tela antes de ativá-las. Nenhuma consulta comprova que um baú esteja
@@ -127,8 +130,18 @@ para a atividade (Avalon, masmorra, mundo aberto, etc.).
   Confira a atualização informada pelo perfil, aguarde e consulte antes de
   encerrar. Campos ausentes e contadores que diminuem nunca geram ganhos.
   Sessões API não são uma medição em tempo real nem de créditos de combate.
-- **Manual:** sem acesso à API, inicie a sessão e some a fama recebida conforme
-  aparece no jogo. Não é possível misturar manual e API na mesma sessão.
+- **Tela (experimental, Windows):** captura visual do Albion em primeiro plano,
+  em segundo plano com OCR local. Reconhece avisos explícitos de fama e tenta
+  identificar o ícone vermelho entre o sinal + e o valor principal. Não soma
+  valores de bônus em parênteses nem números sem vínculo. Selecione a atividade
+  atual (Combate/up ou Coleta) para avisos com ícone sem categoria; o ícone
+  sozinho não distingue a atividade. Pode perder avisos rápidos ou com OCR
+  ilegível. O primeiro quadro é referência contra repetição. Não é uma medição
+  garantida do jogo; não usa dados da memória nem emite comandos.
+- **Manual:** permite somar fama por categoria na mesma sessão. Combate e Coleta
+  têm cartões próprios de ganho e taxa/hora (tempo total da sessão). Lançamentos
+  manuais também podem complementar a leitura visual. API e captura visual
+  não são somadas entre si.
 - O histórico local é salvo a cada lançamento/consulta em `fama_v1.sqlite3`
   (na pasta de dados do AMA). O atualizador inclui esse banco no backup. Fechar
   a janela de fama não encerra a sessão; fechar o AMA encerra com a última
@@ -180,3 +193,17 @@ Mercado/Detalhes; preços, baús e compras continuam sendo capturados.
 Em **Diagnóstico > Verificar novamente**, consulte o maior atraso observado
 na interface, o atraso durante a última atualização e a quantidade de
 operações em memória. São medidas locais, não dados enviados pela rede.
+
+
+## Histórico de compras e vendas
+A página **Histórico** lista somente compras registradas (captura e manuais).
+As vendas e os anúncios ficam em **Vendas**, sem apagar registros antigos.
+Selecione linhas com Ctrl/Shift ou Ctrl+A para obter a quantidade e o total
+gasto incluindo taxas, juros e extras. Valores sem preço são explicitamente
+parciais. Ao atualizar, compras antigas no registro de captura que não estavam
+espelhadas no histórico são restauradas sem sobrescrever correções manuais.
+Compras confirmadas por ID exato de oferta local são gravadas mesmo sem os
+detalhes de uma operação abertos; se o ID não for reconhecido, somente a
+associação contextual anterior de item único pode ser usada (sem inventar preço).
+A captura depende da cidade confirmada, da identificação da oferta e da resposta
+de sucesso; mensagens não decodificadas não geram compras presumidas.

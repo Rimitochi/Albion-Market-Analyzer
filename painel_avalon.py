@@ -35,6 +35,7 @@ class AvalonPanel:
         self.ocr_session=win.OCRSession()
         self.ocr_generation=0
         self.reviewing=False
+        self.review_window=None
         self.draft_key=None
         self.library_cancel=threading.Event()
         self.library_running=False
@@ -104,7 +105,7 @@ class AvalonPanel:
         ttk.Button(tools,text='Importar print',command=self.import_file).pack(side='left')
         ttk.Button(tools,text='Colar print',command=self.paste).pack(side='left',padx=4)
         ttk.Button(tools,text='Salvar captura',command=self.save_capture).pack(side='left')
-        ttk.Button(tools,text='Revisar pendentes',command=self.review_draft).pack(side='left',padx=4)
+        ttk.Button(tools,text='Revisar prints',command=self.review_draft).pack(side='left',padx=4)
         ttk.Button(tools,text='Calibrar mapa',command=self.calibrate).pack(side='left')
         self.library_button=ttk.Button(tools,text='Baixar biblioteca (400)',command=self.library_toggle)
         self.library_button.pack(side='left',padx=4)
@@ -150,10 +151,11 @@ class AvalonPanel:
         ttk.Button(bar,text='Voltar ao catálogo',command=self.return_catalog).pack(side='left',padx=4)
         ttk.Button(bar,text='Descartar print',command=self.discard_capture).pack(side='left')
         preview=ttk.Frame(right);preview.pack(fill='both',expand=True)
-        self.canvas=tk.Canvas(preview,bg='#222a2b',highlightthickness=0)
-        sx=ttk.Scrollbar(preview,orient='horizontal',command=self.canvas.xview);sy=ttk.Scrollbar(preview,command=self.canvas.yview)
-        self.canvas.configure(xscrollcommand=sx.set,yscrollcommand=sy.set)
-        sy.pack(side='right',fill='y');sx.pack(side='bottom',fill='x');self.canvas.pack(fill='both',expand=True)
+        self.map_background=ttk.Style(w).lookup('TFrame','background') or '#d8b995'
+        self.canvas=tk.Canvas(preview,bg=self.map_background,highlightthickness=0,borderwidth=0,relief='flat')
+        self.canvas.pack(fill='both',expand=True)
+        self.canvas.bind('<ButtonPress-1>',lambda e:self.canvas.scan_mark(e.x,e.y))
+        self.canvas.bind('<B1-Motion>',lambda e:self.canvas.scan_dragto(e.x,e.y,gain=1) if self.actual.get() else None)
         self.canvas.bind('<Configure>',self.schedule_draw)
         self.status=tk.StringVar(master=w,value='N: leitura automática do nome abaixo do minimapa • passe o mouse ou clique no portal • prints ficam apenas no computador.' if win.IS_WINDOWS else 'Catálogo de referência • prints ficam apenas no computador.')
         ttk.Label(shell,textvariable=self.status,wraplength=1080,justify='left').pack(fill='x',pady=(5,0))
@@ -162,6 +164,7 @@ class AvalonPanel:
 
     def hide(self):
         if self.filter_job is not None:self.window.after_cancel(self.filter_job);self.filter_job=None
+        if self.review_window is not None and self.review_window.winfo_exists():self.review_window.destroy()
         self.close_portal_preview();self.portal_preview_key=None
         self.automation_preferences=(self.capture_enabled.get(),self.hover_enabled.get(),self.auto_save.get())
         self.capture_enabled.set(False);self.hover_enabled.set(False);self.auto_save.set(False)
@@ -239,6 +242,7 @@ class AvalonPanel:
             total+=1
         if target and self.tree.exists(target):
             self.tree.selection_set(target)
+        if self.review_window is not None and self.review_window.winfo_exists() and hasattr(self,'review_list_refresh'):self.review_list_refresh()
         self.count.set(f'{total} / {len(records)} mapas   •   {local_count} prints locais   •   {len(self.drafts.keys())+int(self.pending is not None and self.draft_key is None)} em revisão')
         if not self.library_running:
             try:cached={p.name for p in (self.archive.root/'referencias').iterdir() if p.suffix=='.webp' and p.is_file()}
@@ -305,7 +309,7 @@ class AvalonPanel:
         self.resize_job=None
         self.canvas.delete('all')
         if self.image is None:
-            self.canvas.create_text(12,15,text='Imagem do mapa',anchor='nw',fill='#cbd5d1')
+            self.canvas.create_text(12,15,text='Imagem do mapa',anchor='nw',fill='#654421')
             self.canvas.config(scrollregion=(0,0,1,1));self.photo=None
             return
         if self.reviewing:
@@ -371,10 +375,17 @@ class AvalonPanel:
                 if len(found)==1:
                     if key=='capture':
                         self.capture_name=self.records[found[0]]['name']
+                        if self.review_window is not None and self.review_window.winfo_exists():
+                            if self.review_tree.selection()==('memory',) and not self.review_name.get():self.review_name.set(self.capture_name)
+                            if self.review_tree.exists('memory'):self.review_tree.item('memory',values=(self.capture_name,))
                         if self.reviewing:self.title.set('Revisar captura — '+self.capture_name)
                         self.status.set('Nome sugerido pelo OCR. Confirme em Salvar captura.')
                     else:self.show_portal(found[0])
                 elif key!='hover':
+                    if key=='capture' and not found and self.pending is not None:
+                        from avalon_auto import plausible_unknown
+                        suggestion=plausible_unknown(result,self.records)
+                        if suggestion:self.capture_name=suggestion
                     self.status.set('OCR: '+('vários nomes encontrados; escolha manualmente.' if found else 'nome não reconhecido; pesquise ou informe o nome.')+(' '+str(result)[:140] if result else ''))
         enabled=self.capture_enabled.get() or self.hover_enabled.get()
         if enabled and not getattr(self.app,'_update_installing',False):
@@ -430,14 +441,13 @@ class AvalonPanel:
         x,y,width=pos
         src=self.display_image if self.display_source is self.image else self.image
         img=src.copy();img.thumbnail((width,290),Image.Resampling.LANCZOS)
-        height=img.height+32
+        x+=width-img.width;width=img.width;height=img.height
         popup=self.portal_preview=tk.Toplevel(self.window)
         popup.withdraw();popup.overrideredirect(True)
-        popup.configure(bg='#222a2b')
+        popup.configure(bg=self.map_background)
         popup.geometry(f'{width}x{height}{x:+d}{y:+d}')
-        tk.Label(popup,text=self.records[key]['name'],bg='#222a2b',fg='white',font=('Segoe UI',11,'bold')).pack(fill='x')
         popup.photo=ImageTk.PhotoImage(img,master=popup)
-        tk.Label(popup,image=popup.photo,bg='#222a2b',borderwidth=0).pack(expand=True)
+        tk.Label(popup,image=popup.photo,bg=self.map_background,borderwidth=0,highlightthickness=0,padx=0,pady=0).pack()
         try:
             popup.attributes('-disabled',True)
             popup.update_idletasks()
@@ -525,7 +535,9 @@ class AvalonPanel:
         session=self.ocr_session
         def work():
             try:
-                try:value=session.read(img)
+                try:
+                    value=vision.screenshot_name(img,self.records,session.read,self.calibration) if kind=='capture' else ''
+                    if not value:value=session.read(img)
                 except RuntimeError:
                     if session.closed:raise
                     value=win.recognize(img)
@@ -656,15 +668,104 @@ class AvalonPanel:
         except Exception as exc:messagebox.showerror('Avalon',str(exc),parent=self.window)
 
     def review_draft(self):
-        keys=self.drafts.keys()
-        if self.pending is not None:
-            self.show_pending();return
-        if not keys:
-            self.status.set('Não há capturas pendentes.');return
-        try:
-            self.pending,self.capture_name=self.drafts.load(keys[0]);self.draft_key=keys[0]
-            self.show_pending()
-        except Exception as exc:self.status.set(f'Captura pendente indisponível: {exc}')
+        """Independent review queue: preview, name/save one, discard selected."""
+        if self.review_window is not None and self.review_window.winfo_exists():
+            self.review_window.deiconify();self.review_window.lift();self.review_list_refresh();return
+        w=self.review_window=tk.Toplevel(self.window);w.title('Revisar prints de Avalon')
+        w.geometry('990x680');w.minsize(670,440);w.transient(self.window)
+        frame=ttk.Frame(w,padding=10);frame.pack(fill='both',expand=True)
+        heading=ttk.Frame(frame);heading.pack(fill='x')
+        total=tk.StringVar(w);ttk.Label(heading,textvariable=total,style='Title.TLabel').pack(side='left')
+        ttk.Label(heading,text='Ctrl / Shift: selecionar vários para excluir').pack(side='right')
+        body=ttk.Panedwindow(frame,orient='horizontal');body.pack(fill='both',expand=True,pady=8)
+        left=ttk.Frame(body);right=ttk.Frame(body,padding=(8,0,0,0));body.add(left,weight=1);body.add(right,weight=3)
+        tree=ttk.Treeview(left,columns=('name',),show='headings',selectmode='extended')
+        tree.heading('name',text='Print / nome sugerido');tree.column('name',width=265)
+        scroll=ttk.Scrollbar(left,command=tree.yview);tree.configure(yscrollcommand=scroll.set)
+        scroll.pack(side='right',fill='y');tree.pack(fill='both',expand=True)
+        cv=tk.Canvas(right,bg=self.map_background,borderwidth=0,highlightthickness=0);cv.pack(fill='both',expand=True)
+        controls=ttk.Frame(right);controls.pack(fill='x',pady=6)
+        ttk.Label(controls,text='Nome do mapa').pack(anchor='w')
+        name=tk.StringVar(w);entry=ttk.Combobox(controls,textvariable=name)
+        entry.configure(postcommand=lambda:entry.configure(values=[r['name'] for r in self.records.values() if av.name_key(name.get()) in av.name_key(r['name'])][:200]))
+        entry.pack(fill='x')
+        hint=tk.StringVar(w,value='Selecione um print para conferir a imagem.')
+        ttk.Label(right,textvariable=hint,wraplength=620).pack(fill='x')
+        state={'key':None,'image':None,'photo':None,'size':None,'known':set()}
+        def current_entries():
+            values={}
+            if self.pending is not None and not self.draft_key:values['memory']=self.capture_name or 'Print importado'
+            for key in self.drafts.keys():
+                try:values[key]=self.drafts.name(key) or 'Sem nome • '+key[:8]
+                except Exception:values[key]='Print indisponível • '+key[:8]
+            return values
+        def refresh_list():
+            entries=current_entries();selected=tree.selection()
+            if set(entries)!=state['known']:
+                state['known']=set(entries)
+                for k in tree.get_children():
+                    if k not in entries:tree.delete(k)
+                for k,label in entries.items():
+                    if tree.exists(k):tree.item(k,values=(label,))
+                    else:tree.insert('','end',iid=k,values=(label,))
+                remaining=[k for k in selected if tree.exists(k)]
+                if remaining:tree.selection_set(*remaining)
+                elif entries:tree.selection_set(next(iter(entries)))
+            total.set(f'{len(entries)} print(s) para revisar')
+        self.review_tree=tree;self.review_name=name;self.review_list_refresh=refresh_list
+        def draw(event=None):
+            cv.delete('all')
+            if state['image'] is None:return
+            img=state['image'].copy();img.thumbnail((max(1,cv.winfo_width()),max(1,cv.winfo_height())),Image.Resampling.LANCZOS)
+            state['photo']=ImageTk.PhotoImage(img,master=w)
+            cv.create_image(cv.winfo_width()//2,cv.winfo_height()//2,anchor='center',image=state['photo'])
+        def choose(event=None):
+            sel=tree.selection();save.configure(state='normal' if len(sel)==1 else 'disabled')
+            delete.configure(state='normal' if sel else 'disabled')
+            if len(sel)!=1:
+                state.update(key=None,image=None);name.set('');draw();hint.set(f'{len(sel)} selecionados. Escolha um para nomear ou exclua os selecionados.');return
+            key=sel[0]
+            if state['key']==key:return
+            try:
+                img,suggestion=(self.pending,self.capture_name) if key=='memory' else self.drafts.load(key)
+                state.update(key=key,image=vision.preview_image(img));name.set(suggestion or '');draw()
+                hint.set('Confira o nome e salve ou selecione prints para excluir.')
+            except Exception as exc:state.update(key=None,image=None);draw();hint.set(str(exc));save.configure(state='disabled')
+        def save_one():
+            key=state['key']
+            if not key:return
+            try:
+                label=av.valid_name(name.get());map_key=av.name_key(label);known=self.records.get(map_key,{})
+                label=known.get('name',label)
+                if self.archive.has(map_key) and not messagebox.askyesno('Substituir print?',f'Substituir o print de {label}?',parent=w):return
+                image,suggestion=(self.pending,self.capture_name) if key=='memory' else self.drafts.load(key)
+                if key=='memory':
+                    if self.calibration and self.calibration.compatible(image):image=self.calibration.region(image,'crop')
+                    elif (box:=vision.visible_map_bounds(image)):image=image.crop(box)
+                saved_key=self.archive.update(label,tier=known.get('tier','?'),image=image)
+                if key!='memory':self.drafts.remove(key)
+                if key=='memory' or self.draft_key==key:self.pending=None;self.draft_key=None;self.reviewing=False
+                state.update(key=None,image=None);name.set('');self.refresh();self.selected=saved_key;self.clear_filters();self.refresh();self.load_selected();refresh_list();choose()
+                self.status.set('Print salvo: '+label)
+            except Exception as exc:messagebox.showerror('Print não salvo',str(exc),parent=w)
+        def discard():
+            keys=tree.selection()
+            if not keys or not messagebox.askyesno('Excluir prints?',f'Excluir {len(keys)} print(s) pendente(s)? Mapas catalogados não serão removidos.',parent=w):return
+            try:
+                for key in keys:
+                    if key!='memory':self.drafts.remove(key)
+                    if key=='memory' or self.draft_key==key:self.pending=None;self.draft_key=None;self.reviewing=False
+                state.update(key=None,image=None);name.set('');draw();self.refresh();refresh_list();choose()
+                self.status.set(f'{len(keys)} print(s) pendente(s) excluído(s).')
+            except Exception as exc:messagebox.showerror('Não foi possível excluir',str(exc),parent=w)
+        buttons=ttk.Frame(frame);buttons.pack(fill='x')
+        save=ttk.Button(buttons,text='Salvar com este nome',command=save_one,state='disabled');save.pack(side='left')
+        delete=ttk.Button(buttons,text='Excluir selecionados',command=discard,state='disabled');delete.pack(side='left',padx=8)
+        ttk.Button(buttons,text='Fechar',command=w.destroy).pack(side='right')
+        self.review_choose=choose;self.review_save=save_one;self.review_delete=discard
+        tree.bind('<<TreeviewSelect>>',choose);tree.bind('<Delete>',lambda e:discard());tree.bind('<Control-a>',lambda e:tree.selection_set(*tree.get_children()))
+        cv.bind('<Configure>',draw);entry.bind('<Return>',lambda e:save_one() if state['key'] else None)
+        refresh_list();choose()
 
     def show_pending(self):
         if self.pending is None:

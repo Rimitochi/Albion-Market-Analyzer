@@ -57,29 +57,24 @@ def totals(records):
 class History:
     def __init__(self,app,api,side):
         self.app,self.api=app,api
-        page=app.pages['Histórico']=ttk.Frame(app.host,padding=10)
-        nav=app.navbuttons['Histórico']=ttk.Button(side,text='Histórico',style='Nav.TButton',
-            command=lambda:app.show_page('Histórico'))
-        nav.pack(fill='x',pady=2,before=app.navbuttons['Configurações'])
-        title=bar(page)
-        ttk.Label(title,text='Histórico',style='Title.TLabel').pack(side='left',padx=(0,18))
-        button(title,'Preços salvos',self.prices)
-        button(title,'Atualizar lista',self.refresh)
-        self.pin=ttk.Button(title,text='Guardar preços atuais',command=self.bookmark)
-        self.pin.pack(side='left')
-        self.summary=tk.StringVar()
-        ttk.Label(page,textvariable=self.summary,wraplength=960,font=(api.UI_FONT,11,'bold')).pack(anchor='w',pady=6)
-        self.tabs=ttk.Notebook(page)
-        self.tabs.pack(fill='both',expand=True)
-        self.tables={}
-        self.byid={}
-        self.details={}
+        self.tables={};self.byid={};self.details={};self.summaries={}
         self._refresh_busy=False;self._refresh_pending=False;self._refresh_generation=0
         self._refresh_queue=queue.Queue();self._select_after=None
-        for kind,label in [('Compra','Compras'),('Venda','Vendas')]:
-            tab=ttk.Frame(self.tabs,padding=8)
-            self.tabs.add(tab,text=label)
-            row=bar(tab)
+        for kind,page_name,title_text in [('Compra','Histórico','Histórico de compras'),('Venda','Vendas','Vendas e anúncios')]:
+            page=app.pages[page_name]=ttk.Frame(app.host,padding=10)
+            nav=app.navbuttons[page_name]=ttk.Button(side,text=page_name,style='Nav.TButton',
+                command=lambda n=page_name:app.show_page(n))
+            nav.pack(fill='x',pady=2,before=app.navbuttons['Configurações'])
+            title=bar(page)
+            ttk.Label(title,text=title_text,style='Title.TLabel').pack(side='left',padx=(0,18))
+            button(title,'Atualizar lista',self.refresh)
+            if kind=='Compra':
+                button(title,'Preços salvos',self.prices)
+                self.pin=ttk.Button(title,text='Guardar preços atuais',command=self.bookmark)
+                self.pin.pack(side='left')
+            self.summaries[kind]=tk.StringVar(value='Carregando registros…')
+            ttk.Label(page,textvariable=self.summaries[kind],wraplength=960,font=(api.UI_FONT,11,'bold')).pack(anchor='w',pady=6)
+            row=bar(page)
             button(row,'Registrar '+kind.lower(),lambda k=kind:self.form(k))
             if kind=='Venda':
                 button(row,'Novo anúncio',lambda:self.form('Anúncio'))
@@ -87,19 +82,25 @@ class History:
             else:
                 button(row,'Vender este item',self.resell)
             button(row,'Ajustar valores',self.edit)
-            hint=('Compras capturadas e manuais. Selecione uma ou mais linhas com Ctrl ou Shift.'
-                  if kind=='Compra' else 'Lance vendas concluídas. Para baixar um anúncio selecione a linha do anúncio. A taxa é cobrada uma vez.')
-            ttk.Label(tab,text=hint,wraplength=920).pack(anchor='w')
             self.details[kind]=tk.StringVar()
-            ttk.Label(tab,textvariable=self.details[kind],wraplength=950,justify='left',anchor='w',
-                      font=(api.UI_FONT,10,'bold')).pack(side='bottom',fill='x',pady=5)
-            cols=('Data e hora','Item','Qtd.','Preço/un.','Gasto' if kind=='Compra' else 'Caixa','Cidade',
-                  'Tipo','Qualidade','Taxas','Juros','Extras','Origem','ID')
-            tree=app.auto_table(tab,cols,(153,235,75,100,110,120,195,105,95,90,90,320,80))
-            tree.filters.numeric.update(('Caixa','Taxas','Juros','Extras','ID'))
+            ttk.Label(page,textvariable=self.details[kind],wraplength=950,justify='left',anchor='w',
+                      font=(api.UI_FONT,11,'bold')).pack(side='bottom',fill='x',pady=7)
+            if kind=='Compra':
+                cols=('Data e hora','Item','Qtd.','Preço/un.','Total gasto','Cidade','Qualidade','Taxas','Juros','Extras','Origem','ID')
+                widths=(153,235,75,100,125,120,105,95,90,90,320,80)
+            else:
+                cols=('Data e hora','Item','Qtd.','Preço/un.','Caixa','Cidade','Tipo','Qualidade','Taxas','Juros','Extras','Origem','ID')
+                widths=(153,235,75,100,110,120,195,105,95,90,90,320,80)
+            tree=app.auto_table(page,cols,widths)
+            tree.configure(selectmode='extended')
+            tree.filters.numeric.update(set(cols)&{'Total gasto','Caixa','Taxas','Juros','Extras','ID'})
             self.tables[kind]=tree
             tree.bind('<<TreeviewSelect>>',lambda e,k=kind:self.describe(k))
-            tree.bind('<Double-1>',lambda e,t=tree:self.prices() if t.identify_row(e.y) else None)
+            def select_all(event,t=tree):
+                t.selection_set(*t.get_children());return 'break'
+            tree.bind('<Control-a>',select_all)
+            if kind=='Compra':tree.bind('<Double-1>',lambda e,t=tree:self.prices() if t.identify_row(e.y) else None)
+        self.summary=self.summaries['Compra']
 
     def bookmark(self):
         app=self.app
@@ -128,7 +129,7 @@ class History:
         return self.api.display_name(uid,self.app.names)
 
     def selected(self):
-        kind=('Compra','Venda')[self.tabs.index('current')]
+        kind='Venda' if self.app.auto_page=='Vendas' else 'Compra'
         return [self.byid[i] for i in self.tables[kind].selection() if i in self.byid]
 
     def one(self):
@@ -165,12 +166,14 @@ class History:
         def work():
             try:
                 with api.db_session() as db:data=h.rows(db,server)
-                income=cost=missing=0;tables={'Compra':[],'Venda':[]}
+                spent=income=0;missing={'Compra':0,'Venda':0};tables={'Compra':[],'Venda':[]};quantities=0
                 for r in data:
                     kind='Compra' if r['kind']=='Compra' else 'Venda'
                     a=h.amounts(r);cash=a['cash'] if a else None
-                    if cash is None:missing+=1
-                    else:income+=max(0,cash);cost+=max(0,-cash)
+                    if kind=='Compra':quantities+=r['qty']
+                    if cash is None:missing[kind]+=1
+                    elif kind=='Compra':spent-=cash
+                    else:income+=cash
                     label=r['method']
                     if r['kind']=='Anúncio':label=f"Anúncio • restam {r['remaining']}" if r['remaining'] else 'Anúncio concluído'
                     if r['parent']:label=f"Venda do anúncio #{r['parent']}"
@@ -180,8 +183,12 @@ class History:
                         api.CITY_LABEL.get(r['city'],r['city']),label,api.QUALITY_LABELS.get(r['quality']),
                         fmt(a['tax']+a['fee'] if a else None),fmt(a['interest'] if a else None),
                         fmt(r['other']),r['origin'],r['id'])
+                    if kind=='Compra':cells=cells[:6]+cells[7:]
                     tables[kind].append((str(r['id']),cells,('odd' if r['id']%2 else 'even',)))
-                summary=f"{server.upper()}  •  Todas as operações  |  Entradas líquidas {fmt(income)}  |  Saídas {fmt(cost)}  |  Saldo {fmt(income-cost)}"+(f"  •  Parcial, {missing} sem preço" if missing else '')
+                summary={'Compra':f'{server.upper()} • {len(tables["Compra"])} compras • {api.money(quantities)} unidades • Gasto registrado: {fmt(spent)} pratas',
+                         'Venda':f'{server.upper()} • {len(tables["Venda"])} registros • Movimento líquido: {fmt(income)} pratas'}
+                for k in summary:
+                    if missing[k]:summary[k]+=f' • Parcial: {missing[k]} sem preço identificado.'
                 self._refresh_queue.put((gen,server,data,tables,summary,None))
             except Exception as exc:self._refresh_queue.put((gen,server,[],{},'',str(exc)))
         self.app.start_local_ui_job(work)
@@ -192,7 +199,8 @@ class History:
         except queue.Empty:self.app.after(60,self._poll_refresh);return
         if gen!=self._refresh_generation or server!=self.app.cfg['servidor'] or error:
             self._refresh_busy=False
-            if error and gen==self._refresh_generation:self.summary.set('Histórico temporariamente indisponível: '+error)
+            if error and gen==self._refresh_generation:
+                for var in self.summaries.values():var.set('Histórico temporariamente indisponível: '+error)
             self._start_refresh();return
         selected={kind:t.selection() for kind,t in self.tables.items()}
         self.byid={str(r['id']):r for r in data}
@@ -212,24 +220,24 @@ class History:
                     ident=self._select_after[1];tree.selection_set(ident);tree.see(ident);self._select_after=None
                 else:tree.selection_set(*[i for i in selected[kind] if i in available])
                 self.describe(kind)
-            self.summary.set(summary)
+            for k,var in self.summaries.items():var.set(summary[k])
             self._refresh_busy=False;self._start_refresh()
         paint()
 
     def describe(self,kind):
         selected=[self.byid[i] for i in self.tables[kind].selection() if i in self.byid]
         if not selected:
-            self.details[kind].set('Clique para ver o cálculo. Duplo clique abre os preços salvos.')
+            self.details[kind].set('Selecione compras com Ctrl ou Shift para somar. Ctrl+A seleciona todas as linhas visíveis.' if kind=='Compra' else 'Selecione uma ou mais operações para somar.')
             return
         a,missing=totals(selected)
-        text=f"{len(selected)} selecionada(s)   •   Bruto {fmt(a['gross'])}   •   Imposto {fmt(a['tax'])}   •   Ordem {fmt(a['fee'])}   •   Juros {fmt(a['interest'])}   •   Extras {fmt(a['other'])}"
+        text=f"{len(selected)} selecionada(s) • {self.api.money(sum(r['qty'] for r in selected))} un.   •   Bruto {fmt(a['gross'])}   •   Imposto {fmt(a['tax'])}   •   Ordem {fmt(a['fee'])}   •   Juros {fmt(a['interest'])}   •   Extras {fmt(a['other'])}"
         text+='\n'+('Total gasto '+fmt(-a['cash']) if kind=='Compra' else 'Movimento líquido '+fmt(a['cash']))
         if missing:text+=f' • Parcial, {missing} sem preço. Use Ajustar valores.'
         if len(selected)==1:
             r=selected[0]
             text+=f"  •  {r['uid']}  •  Imposto {r['tax']:g}%  |  Ordem {r['fee']:g}%  |  Juros {r['interest']:g}%"
             if r['kind']=='Anúncio':
-                paid=sum(h.amounts(v)['cash'] for v in self.byid.values() if v['parent']==r['id'])
+                paid=sum(a2['cash'] for v in self.byid.values() if v['parent']==r['id'] and (a2:=h.amounts(v)) is not None)
                 text+=f"\nLíquido acumulado do anúncio com vendas e custos: {fmt(paid+a['cash'])}"
         self.details[kind].set(text)
 
@@ -306,9 +314,8 @@ class History:
                 return
             win.destroy()
             self.app.auto_trade_signature=None
-            self.tabs.select(0 if kind=='Compra' else 1)
             self._select_after=('Compra' if kind=='Compra' else 'Venda',str(ident))
-            self.app.show_page('Histórico')
+            self.app.show_page('Histórico' if kind=='Compra' else 'Vendas')
             tree=self.tables['Compra' if kind=='Compra' else 'Venda']
             if str(ident) in tree.get_children():
                 tree.selection_set(str(ident))

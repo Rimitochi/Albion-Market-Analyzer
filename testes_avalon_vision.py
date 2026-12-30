@@ -43,7 +43,7 @@ class VisionTests(unittest.TestCase):
         read.assert_called_once()
 
     def test_dimmed_title_with_independent_header(self):
-        read=Mock(side_effect=['Te bitos-OdoXI Un','Tebitas-Odoxiium','','bitos-Odoxlum'])
+        read=Mock(side_effect=['Te bitos-OdoXI Un','Tebitas-Odoxiium','','','','bitos-Odoxlum'])
         result=v.read_map(self.frame(),self.records,read)
         self.assertEqual(result.key,'tebitosodoxlum')
         self.assertFalse(result.confirmed_new)
@@ -81,5 +81,22 @@ class VisionTests(unittest.TestCase):
         self.assertEqual(v.fit_layout((640,320),(800,600)),((800,400),(0,100),(800,600)))
         self.assertEqual(v.fit_layout((320,640),(800,600)),((300,600),(250,0),(800,600)))
         self.assertEqual(v.fit_layout((1200,300),(800,600),True),((1200,300),(0,150),(1200,600)))
+
+    def test_wide_gray_bands_and_transparency(self):
+        image=Image.new('RGB',(1000,400),(120,120,120))
+        ImageDraw.Draw(image).rectangle((401,0,649,399),fill=(60,77,95))
+        cropped=v.trim_neutral_padding(image)
+        self.assertGreater(cropped.width,240)
+        self.assertLess(cropped.width,270)
+        alpha=Image.new('RGBA',(500,400),(0,0,0,0))
+        ImageDraw.Draw(alpha).rectangle((100,50,399,349),fill=(60,77,95,255))
+        self.assertEqual(v.trim_neutral_padding(alpha).size,(300,300))
+        frame=v.preview_image(self.frame(size=(1920,1080)))
+        self.assertEqual(frame.mode,'RGBA')
+        self.assertEqual(frame.getpixel((0,0))[3],0)
+        self.assertEqual(frame.getpixel((frame.width//2,frame.height//2))[3],255)
+
+    def test_screenshot_hud_ocr(self):
+        self.assertEqual(v.screenshot_name(self.frame(),self.records,Mock(return_value='VI Tebitos-Odoxlum 01:09')),'Tebitos-Odoxlum')
 
 if __name__=='__main__':unittest.main()

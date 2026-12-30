@@ -52,6 +52,43 @@ class HistoryTests(unittest.TestCase):
             found=h.purchases(db,'west',{'uid':item,'op':'Revenda','quality':1})
             self.assertEqual([r['qty'] for r in found],[3,7])
 
+    def test_recover_missing_mirror_without_replacing_corrections(self):
+        m.ama_store_purchase('a','one',('west','Martlock'),item,1,2,10000,'10',30)
+        with m.db_session() as db:
+            db.execute('DROP TRIGGER ama_record_trade')
+            db.execute('DROP TABLE ama_finance_ready_2')
+            db.execute('UPDATE ama_trades SET raw=12345 WHERE token="one"')
+            db.execute("INSERT INTO ama_auto_purchases VALUES('a','two','west','Martlock',?,1,3,40000,'11',31,'captura')",(item,))
+        with m.db_session() as db:
+            h.reconcile_purchases(db)
+            self.assertEqual({r['token']:r['raw'] for r in h.rows(db,'west','Compra')},{'one':12345,'two':40000})
+            h.reconcile_purchases(db)
+        m.ama_store_purchase('a','three',('west','Martlock'),item,1,4,50000,'12',32)
+        with m.db_session() as db:self.assertEqual(len(h.rows(db,'west','Compra')),3)
+
+    def test_purchase_without_open_details_and_selection_switch(self):
+        tracker=m.AMAActionTracker();tracker.reset(('west','Martlock'));now=time.time()
+        row=('1234',item,'Martlock',1,'offer',12.5,100,now+3600,now,'captura')
+        tracker.orders[('flow','1234')]=(row,125000,now)
+        req=('request',83,0,{0:1234,1:3,2:0})
+        tracker.observe('flow','request1',req,now)
+        tracker.track('new',{item:1},'west',(now,'{"key":"new"}'))
+        tracker.observe('flow','response1',('response',83,0,{}),now+1)
+        tracker.observe('flow','request2',req,now+2)
+        tracker.track(None,{})
+        tracker.observe('flow','response2',('response',83,0,{}),now+3)
+        tracker.observe('flow','response2',('response',83,0,{}),now+3)
+        tracker.observe('flow','request3',req,now+4)
+        tracker.observe('flow','response3',('response',83,1,{}),now+5)
+        tracker.observe('flow','unknown',('request',83,0,{0:5678,1:5,2:0}),now+6)
+        tracker.observe('flow','response4',('response',83,0,{}),now+7)
+        with m.db_session() as db:
+            records=h.rows(db,'west','Compra')
+            self.assertEqual(len(records),2)
+            self.assertEqual({r['session'] for r in records},{tracker.background_session,'new'})
+            self.assertEqual(sum(r['qty'] for r in records),6)
+            self.assertEqual(m.totals(records)[0]['cash'],-750000)
+
     def test_craft(self):
         with m.db_session() as db:
             db.execute('INSERT INTO ama_auto_sessions VALUES (?,?,?,?)',('sess','west',1,json.dumps(dict(key='abc'))))
@@ -123,6 +160,7 @@ class HistoryTests(unittest.TestCase):
             app.cfg['servidor']='west'
             with m.db_session() as db:
                 h.save_trade(db,'west','Compra',item,1,'Martlock',3,250*money)
+                h.save_trade(db,'west','Compra',item,1,'Martlock',2,100*money,interest=5)
                 h.save_trade(db,'west','Anúncio',item,1,'Martlock',3,350*money,fee=2.5)
             app.show_page('Histórico')
             panel=app.ledger
@@ -133,10 +171,12 @@ class HistoryTests(unittest.TestCase):
                 self.assertFalse(panel._refresh_busy)
             settle()
             t=panel.tables['Compra']
-            self.assertEqual(len(t.get_children()),1)
-            t.selection_set(t.get_children()[0])
+            self.assertEqual(len(t.get_children()),2)
+            t.selection_set(*t.get_children())
             panel.describe('Compra')
-            self.assertIn('750,00',panel.details['Compra'].get())
+            self.assertIn('960,00',panel.details['Compra'].get())
+            self.assertIn('10,00',panel.details['Compra'].get())
+            self.assertEqual(app.auto_page,'Histórico')
             panel.prices()
             panel.form('Venda')
             panel.refresh()

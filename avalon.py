@@ -84,7 +84,7 @@ def safe_image(source):
             raise ValueError('Imagem muito grande; limite de 32 megapixels.')
         if img.format not in ('PNG','JPEG','WEBP','BMP'):
             raise ValueError('Use uma imagem PNG, JPEG, WebP ou BMP.')
-        return ImageOps.exif_transpose(img).convert('RGB')
+        return ImageOps.exif_transpose(img).convert('RGBA' if 'A' in img.getbands() or 'transparency' in img.info else 'RGB')
 
 def remote_image(row,cache_path=None):
     slug = row['name'].lower()
