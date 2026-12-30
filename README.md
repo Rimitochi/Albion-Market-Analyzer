@@ -69,3 +69,36 @@ Windows; na ausência de OCR, digite o nome.
 Confira os [termos do Albion Online](https://albiononline.com/terms_and_conditions)
 e a orientação sobre ferramentas de mapeamento antes de usar atalhos durante
 o jogo. O AMA não garante que ferramentas de terceiros sejam aprovadas.
+
+### Consulta por mouse e biblioteca offline (Auto 22)
+
+- Na janela **Mapas • Avalon**, o botão **Só baús azuis** filtra os mapas
+  conhecidos com baús azuis. Clique no cabeçalho Azuis para ordenar.
+- A opção **Consultar portal ao parar/clicar** consulta somente o texto visível
+  perto do cursor quando o Albion está em primeiro plano. Aguardamos cerca
+  de 550 ms de repouso do mouse e usamos OCR local com correspondência exata;
+  o mapa anterior permanece aberto se o nome não for identificado. O resultado
+  aparece na janela externa já aberta, sem pressionar teclas, mover o mouse,
+  registrar ligações entre regiões ou forçar uma sobreposição.
+- **Baixar biblioteca (400)** consulta as imagens públicas do Avalon Atlas na
+  versão fixa indicada acima e armazena os originais WebP no cache privado
+  `avalon/referencias/`. Os metadados já vêm no instalador. O download é
+  opcional, sequencial, retomável e pode ser pausado. Se a fonte bloquear ou
+  faltar conexão, tente mais tarde. Uma imagem capturada pelo usuário sempre
+  tem preferência sobre a de referência.
+- Para catalogar por N automaticamente, primeiro habilite os atalhos, abra o
+  mapa e capture um print completo. Clique em **Calibrar mapa** e marque o
+  retângulo apertado do nome na parte inferior do mapa (fora do minimapa).
+  Em seguida selecione a área do mapa que quer salvar, ou a imagem inteira.
+  Ative **Salvar N automaticamente**. O AMA salva somente nomes completos
+  identificados na região calibrada, na resolução original. Ao alterar a
+  resolução, calibre novamente. Imagens de maior resolução são preservadas
+  e o número de capturas e a data da última captura ficam registrados.
+- Nomes novos plausíveis são guardados em **Revisar pendentes** para confirmar
+  antes de entrar no catálogo. Se não houver nome, não catalogamos um mapa
+  arbitrário. Um print sem identificação pode ficar em memória para revisão.
+- As opções de captura de tela são desligadas ao fechar a janela Avalon.
+  Consulte o suporte do jogo sobre a permissão para reconhecimento automático
+  de tela antes de ativá-las. Nenhuma consulta comprova que um baú esteja
+  disponível naquele momento. O catálogo é de características estáticas.
+

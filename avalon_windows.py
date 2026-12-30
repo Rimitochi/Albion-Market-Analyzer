@@ -1,5 +1,8 @@
 """Capturas explícitas de tela e OCR local do Windows. Nunca envia teclas ao jogo."""
 import base64
+import json
+import queue
+import threading
 import os
 from pathlib import Path
 import subprocess
@@ -70,6 +73,103 @@ def recognize(image):
                 raise RuntimeError('O Windows não possui idioma de OCR instalado; digite o nome.')
             raise RuntimeError('OCR do Windows indisponível. Confira o idioma de OCR ou digite o nome.')
         return result.stdout.decode('utf-8',errors='replace').strip()
+
+def _ocr_input(image,path):
+    gray=ImageOps.grayscale(image)
+    factor=min(2,2400/max(gray.size))
+    gray=gray.resize((max(1,int(gray.width*factor)),max(1,int(gray.height*factor))))
+    ImageOps.autocontrast(gray).save(path)
+
+# Keep the expensive WinRT engine alive only while the Avalon window is in use.
+_init,_operation=OCR_SCRIPT.split('$file = AwaitResult',1)
+_operation=('$file = AwaitResult'+_operation).replace('$env:AMA_OCR_IMAGE','$path')
+_engine="""  $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+  if ($null -eq $engine) { throw 'AMA_OCR_NO_LANGUAGE' }
+"""
+_operation=_operation.replace(_engine,'').replace('  $stream.Dispose()','  if ($null -ne $bitmap) { $bitmap.Dispose() }\n  $stream.Dispose()').replace('[Console]::Write($result.Text)',"return (($result.Lines | ForEach-Object { $_.Text }) -join [Environment]::NewLine)")
+SESSION_SCRIPT=_init+"""
+[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false)
+"""+_engine+"""
+function ReadImage($path) {
+"""+_operation+"""
+}
+while ($null -ne ($line = [Console]::ReadLine())) {
+  try {
+    $path = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($line))
+    $text = ReadImage $path
+    [Console]::WriteLine((ConvertTo-Json -Compress -InputObject @{text=$text}))
+  } catch {
+    [Console]::WriteLine((ConvertTo-Json -Compress -InputObject @{error='OCR indisponivel'}))
+  }
+}
+"""
+
+class OCRSession:
+    """Um worker local reutilizável, sem chamadas de rede e sem fila ilimitada."""
+    def __init__(self):
+        self.process=None
+        self.lock=threading.Lock()
+        self.closed=False
+
+    def _start(self):
+        ps=Path(os.environ.get('SystemRoot',r'C:\Windows'))/'System32/WindowsPowerShell/v1.0/powershell.exe'
+        encoded=base64.b64encode(SESSION_SCRIPT.encode('utf-16-le')).decode('ascii')
+        proc=subprocess.Popen([str(ps),'-NoProfile','-NonInteractive','-STA','-EncodedCommand',encoded],
+            stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
+            text=True,encoding='utf-8',errors='replace',bufsize=1,creationflags=subprocess.CREATE_NO_WINDOW)
+        results=queue.Queue()
+        self.process=proc;self.results=results
+        def reader():
+            try:
+                for line in proc.stdout:results.put(line)
+            finally:
+                results.put(None)
+                try:proc.stdout.close();proc.wait(timeout=2)
+                except (OSError,subprocess.TimeoutExpired):pass
+        threading.Thread(target=reader,daemon=True).start()
+
+    def read(self,image):
+        if not IS_WINDOWS:raise RuntimeError('OCR disponível apenas no Windows.')
+        with self.lock:
+            if self.closed:raise RuntimeError('Sessão de OCR encerrada.')
+            try:
+                if self.process is None or self.process.poll() is not None:self._start()
+                if self.closed:
+                    self.close();raise RuntimeError('Sessão encerrada.')
+                with tempfile.TemporaryDirectory(prefix='ama-ocr-') as folder:
+                    path=Path(folder)/'ocr.png'
+                    _ocr_input(image,path)
+                    self.process.stdin.write(base64.b64encode(str(path).encode('utf-8')).decode('ascii')+'\n')
+                    self.process.stdin.flush()
+                    result=self.results.get(timeout=20)
+                    if result is None:raise RuntimeError('OCR sem resposta.')
+                    data=json.loads(result)
+                    if 'error' in data:raise RuntimeError('OCR indisponível.')
+                    return str(data.get('text') or '').strip()
+            except Exception as exc:
+                self.stop()
+                raise RuntimeError('OCR do Windows indisponível. Confira o idioma instalado.') from exc
+
+    def stop(self):
+        p=self.process
+        self.process=None
+        if p is not None:
+            try:p.terminate()
+            except OSError:pass
+            try:p.stdin.close()
+            except OSError:pass
+
+    def close(self):
+        self.closed=True;self.stop()
+
+def cursor_state():
+    if not IS_WINDOWS:return None
+    import ctypes as c
+    from ctypes import wintypes as w
+    u=c.windll.user32
+    point=w.POINT()
+    if not u.GetCursorPos(c.byref(point)):return None
+    return point.x,point.y,bool(u.GetAsyncKeyState(1)&0x8000)
 
 def foreground_game():
     """Apenas confere a janela visível pelo título e nome do executável."""
@@ -153,3 +253,37 @@ def capture_region(u,hwnd,tooltip):
     if all(high<5 for low,high in image.convert('RGB').getextrema()):
         raise RuntimeError('Captura escura; experimente o modo janela sem bordas.')
     return image
+
+def place_secondary(widget_hwnd,game_hwnd):
+    """Move a janela normal do catálogo para outro monitor, sem foco ou topmost."""
+    if not IS_WINDOWS:return False
+    import ctypes as c
+    from ctypes import wintypes as w
+    u=c.windll.user32
+    u.GetAncestor.argtypes=[w.HWND,w.UINT];u.GetAncestor.restype=w.HWND
+    u.MonitorFromWindow.argtypes=[w.HWND,w.DWORD];u.MonitorFromWindow.restype=w.HANDLE
+    u.GetWindowRect.argtypes=[w.HWND,c.POINTER(w.RECT)]
+    u.SetWindowPos.argtypes=[w.HWND,w.HWND,c.c_int,c.c_int,c.c_int,c.c_int,w.UINT]
+    hwnd=u.GetAncestor(widget_hwnd,2) or widget_hwnd
+    current=u.MonitorFromWindow(hwnd,2);game=u.MonitorFromWindow(game_hwnd,2)
+    if current!=game:return True
+    class MonitorInfo(c.Structure):
+        _fields_=[('cbSize',w.DWORD),('rcMonitor',w.RECT),('rcWork',w.RECT),('dwFlags',w.DWORD)]
+    u.GetMonitorInfoW.argtypes=[w.HANDLE,c.POINTER(MonitorInfo)]
+    monitors=[]
+    callback_type=c.WINFUNCTYPE(w.BOOL,w.HANDLE,w.HDC,c.POINTER(w.RECT),w.LPARAM)
+    @callback_type
+    def cb(handle,_dc,_rect,_data):
+        if handle!=game:
+            info=MonitorInfo();info.cbSize=c.sizeof(info)
+            if u.GetMonitorInfoW(handle,c.byref(info)):
+                r=info.rcWork;monitors.append((r.left,r.top,r.right,r.bottom))
+        return True
+    u.EnumDisplayMonitors.argtypes=[w.HDC,c.POINTER(w.RECT),callback_type,w.LPARAM]
+    if not u.EnumDisplayMonitors(None,None,cb,0) or not monitors:return False
+    left,top,right,bottom=monitors[0]
+    rect=w.RECT()
+    if not u.GetWindowRect(hwnd,c.byref(rect)):return False
+    width=min(rect.right-rect.left,right-left);height=min(rect.bottom-rect.top,bottom-top)
+    # SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER: não retira o foco.
+    return bool(u.SetWindowPos(hwnd,None,left,top,width,height,0x10|0x4|0x200))

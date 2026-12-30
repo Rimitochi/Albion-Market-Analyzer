@@ -11,6 +11,7 @@ import tempfile
 import unicodedata
 from urllib.parse import quote, urlsplit
 from urllib.request import Request, urlopen
+from urllib.error import HTTPError
 
 from PIL import Image, ImageOps
 
@@ -85,7 +86,7 @@ def safe_image(source):
             raise ValueError('Use uma imagem PNG, JPEG, WebP ou BMP.')
         return ImageOps.exif_transpose(img).convert('RGB')
 
-def remote_image(row):
+def remote_image(row,cache_path=None):
     slug = row['name'].lower()
     if not re.fullmatch(r'[a-z0-9-]+',slug):
         raise ValueError('Mapa não possui imagem de referência.')
@@ -96,7 +97,46 @@ def remote_image(row):
         data = response.read(MAX_IMAGE_BYTES+1)
         if len(data)>MAX_IMAGE_BYTES:
             raise ValueError('Imagem remota acima do limite.')
-    return safe_image(BytesIO(data))
+    img=safe_image(BytesIO(data))
+    if cache_path is not None:
+        try:atomic_write(cache_path,lambda p:p.write_bytes(data))
+        except OSError:pass
+    return img
+
+def reference_path(row,root):
+    key=name_key(row['name'])
+    return Path(root)/'avalon'/'referencias'/(sha256(key.encode('utf-8')).hexdigest()+'.webp')
+
+def reference_image(row,root):
+    # Cache privado, separado dos prints. A origem permanece Avalon Atlas.
+    dest=reference_path(row,root)
+    if dest.is_file():
+        try:return safe_image(dest)
+        except (OSError,ValueError):pass
+    return remote_image(row,cache_path=dest)
+
+def download_library(rows,root,cancel,progress,interval=.5):
+    """Download opcional, sequencial, pausável e retomável de imagens públicas."""
+    rows=list(rows)
+    available=failed=consecutive=0
+    for i,row in enumerate(rows,1):
+        if cancel.is_set():break
+        dest=reference_path(row,root)
+        cached=dest.is_file()
+        try:
+            reference_image(row,root)
+            if dest.is_file():available+=1;consecutive=0
+            else:failed+=1;consecutive+=1
+        except HTTPError as exc:
+            failed+=1;consecutive+=1
+            if exc.code in (403,429):
+                progress(i,len(rows),available,failed)
+                return dict(available=available,failed=failed,stopped='Limite da fonte; tente mais tarde.')
+        except (ValueError,OSError):failed+=1;consecutive+=1
+        progress(i,len(rows),available,failed)
+        if consecutive>=5:return dict(available=available,failed=failed,stopped='Fonte ou gravação indisponível; tente novamente.')
+        if not cached and cancel.wait(interval):break
+    return dict(available=available,failed=failed,stopped='Pausado' if cancel.is_set() else 'Concluído')
 
 def atomic_write(path, writer):
     path.parent.mkdir(parents=True,exist_ok=True)
@@ -135,7 +175,7 @@ class Archive:
                 combined[key] = {'name':row['name'],'tier':row.get('tier','?'),'spots':{},'chests':{},'dungeons':{}}
         return combined
 
-    def update(self,name,tier=None,notes=None,image=None):
+    def update(self,name,tier=None,notes=None,image=None,prefer_larger=False):
         name=valid_name(name)
         key=name_key(name)
         info=dict(self.local.get(key,{}))
@@ -147,8 +187,19 @@ class Archive:
         if image is not None:
             if image.width*image.height>MAX_PIXELS:
                 raise ValueError('Imagem muito grande.')
-            atomic_write(self.path(key),lambda p:image.convert('RGB').save(p,format='PNG',compress_level=3))
-            info['date']=datetime.now(timezone.utc).isoformat()
+            had_image=self.has(key)
+            replace=True
+            if prefer_larger and had_image:
+                try:
+                    with Image.open(self.path(key)) as old:
+                        replace=image.width*image.height>old.width*old.height
+                except OSError:pass
+            stamp=datetime.now(timezone.utc).isoformat()
+            if replace:
+                atomic_write(self.path(key),lambda p:image.convert('RGB').save(p,format='PNG',compress_level=3))
+                info['date']=stamp
+            info['last_capture']=stamp
+            info['captures']=int(info.get('captures',1 if had_image else 0))+1
         updated={**self.local,key:info}
         atomic_write(self.index,lambda p:p.write_text(json.dumps(updated,ensure_ascii=False,indent=2),encoding='utf-8'))
         self.local=updated

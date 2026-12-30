@@ -1,0 +1,158 @@
+"""Testes de consulta estática, calibração e biblioteca offline."""
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from io import BytesIO
+from threading import Event
+from unittest.mock import Mock, patch
+from urllib.error import HTTPError
+import os
+import sys
+import time
+import unittest
+
+from PIL import Image, ImageDraw, ImageFont
+import avalon as av
+import avalon_windows as win
+from avalon_auto import HoverGate, Calibration, Drafts, title_key, plausible_unknown
+
+class AvalonAuto(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.base=av.read_catalog()
+
+    def test_hover_estavel_clique(self):
+        a=HoverGate()
+        self.assertFalse(a.feed(33,(100,300,False),0))
+        self.assertFalse(a.feed(33,(104,305,False),.45))
+        self.assertTrue(a.feed(33,(105,306,False),.56))
+        self.assertFalse(a.feed(33,(100,300,False),1.5))
+        self.assertTrue(a.feed(33,(100,300,False),2.26))
+        self.assertFalse(a.feed(33,(100,300,False),5))
+        self.assertFalse(a.feed(33,(100,300,True),5.1))
+        self.assertTrue(a.feed(33,(100,300,False),5.28))
+        self.assertFalse(a.feed(33,(300,100,False),5.6))
+        self.assertFalse(a.feed(33,(300,100,False),6.5,available=False))
+        self.assertTrue(a.feed(33,(300,100,False),6.6))
+        self.assertFalse(a.feed(None,None,8))
+        self.assertFalse(a.feed(34,(300,100,False),8.1))
+
+    def test_titulo_sem_adivinhacao(self):
+        self.assertEqual(title_key('Ouyos - Aoeuam',self.base),'ouyosaoeuam')
+        self.assertIsNone(title_key('Você viu Ouyos-Aoeuam agora',self.base))
+        self.assertIsNone(title_key('Casitos-Alieam\nOuyos-Aoeuam',self.base))
+        self.assertIsNone(title_key('Ouyos-Aoeuarn',self.base))
+        self.assertEqual(plausible_unknown('Novo-Mapa',self.base),'Novo-Mapa')
+        self.assertEqual(plausible_unknown('Ouyos-Aoeuam',self.base),'')
+
+    def test_calibracao_persistida(self):
+        image=Image.new('RGB',(1920,1080),(23,42,90))
+        cal=Calibration.make(image.size,(.3,.8,.7,.9),(.1,.1,.9,.8))
+        self.assertEqual(cal.region(image,'title').size,(768,108))
+        self.assertEqual(cal.region(image,'crop').size,(1536,756))
+        self.assertFalse(cal.compatible(Image.new('RGB',(1280,720))))
+        with self.assertRaises(ValueError):cal.region(Image.new('RGB',(1280,720)),'title')
+        with self.assertRaises(ValueError):Calibration.make(image.size,(.6,.8,.3,.9))
+        with TemporaryDirectory() as d:
+            cal.save(d);self.assertEqual(Calibration.load(d),cal)
+
+    def test_imagem_maior_e_historico(self):
+        with TemporaryDirectory() as d:
+            a=av.Archive(d)
+            key=a.update('Novo-Mapa',image=Image.new('RGB',(800,600),(255,0,0)),prefer_larger=True)
+            a.update('Novo-Mapa',image=Image.new('RGB',(400,300),(0,255,0)),prefer_larger=True)
+            self.assertEqual(av.safe_image(a.path(key)).size,(800,600))
+            self.assertEqual(av.safe_image(a.path(key)).getpixel((0,0)),(255,0,0))
+            a.update('Novo-Mapa',image=Image.new('RGB',(1000,800),(0,0,255)),prefer_larger=True)
+            self.assertEqual(av.safe_image(a.path(key)).size,(1000,800))
+            self.assertEqual(av.Archive(d).local[key]['captures'],3)
+
+    def test_pendentes(self):
+        with TemporaryDirectory() as d:
+            drafts=Drafts(d)
+            key=drafts.add(Image.new('RGB',(320,240),(12,13,14)),'Novo-Mapa')
+            self.assertEqual(Drafts(d).keys(),[key])
+            img,name=Drafts(d).load(key)
+            self.assertEqual((img.size,name),((320,240),'Novo-Mapa'))
+            drafts.remove(key);self.assertEqual(drafts.keys(),[])
+
+    def test_biblioteca_400_retomavel(self):
+        buf=BytesIO();Image.new('RGB',(20,15),(50,90,120)).save(buf,format='WEBP');raw=buf.getvalue()
+        progress=Mock()
+        def fetch(row,cache_path=None):
+            self.assertIsNotNone(cache_path)
+            av.atomic_write(cache_path,lambda p:p.write_bytes(raw))
+            return av.safe_image(BytesIO(raw))
+        with TemporaryDirectory() as d,patch.object(av,'remote_image',side_effect=fetch) as download:
+            rows=list(self.base.values())
+            result=av.download_library(rows,d,Event(),progress,interval=0)
+            self.assertEqual((result['available'],result['failed'],download.call_count),(400,0,400))
+            sample=av.reference_path(rows[0],d);self.assertEqual(sample.read_bytes(),raw)
+            download.reset_mock()
+            result=av.download_library(rows,d,Event(),progress,interval=0)
+            self.assertEqual(result['available'],400);download.assert_not_called()
+            self.assertEqual(av.reference_image(rows[0],d).size,(20,15))
+
+    def test_biblioteca_retorno_429(self):
+        with TemporaryDirectory() as d,patch.object(av,'remote_image',side_effect=HTTPError('https://raw.githubusercontent.com',429,'Too Many Requests',{},None)) as download:
+            result=av.download_library(self.base.values(),d,Event(),Mock(),interval=0)
+            self.assertEqual(download.call_count,1)
+            self.assertIn('Limite',result['stopped'])
+
+    @unittest.skipUnless(sys.platform=='win32','OCR real no Windows')
+    def test_ocr_reutilizado_windows(self):
+        font=ImageFont.truetype(str(Path(os.environ.get('WINDIR',r'C:\Windows'))/'Fonts'/'arial.ttf'),54)
+        one=Image.new('RGB',(800,190),'white')
+        ImageDraw.Draw(one).text((20,45),'Ouyos-Aoeuam',font=font,fill='black')
+        try:baseline=win.recognize(one)
+        except RuntimeError as exc:self.skipTest(str(exc))
+        self.assertIn('ouyosaoeuam',av.exact_names(baseline,self.base))
+        session=win.OCRSession()
+        try:
+            start=time.perf_counter();text=session.read(one);first=time.perf_counter()-start
+            self.assertEqual(title_key(text,self.base),'ouyosaoeuam')
+            process=session.process
+            two=Image.new('RGB',(800,190),'white')
+            ImageDraw.Draw(two).text((20,45),'Casitos-Alieam',font=font,fill='black')
+            start=time.perf_counter();text=session.read(two);second=time.perf_counter()-start
+            self.assertEqual(title_key(text,self.base),'casitosalieam')
+            self.assertIs(process,session.process)
+            print(f'OCR Avalon: inicialização {first:.3f}s; consulta seguinte {second:.3f}s')
+        finally:session.close()
+
+    @unittest.skipUnless(sys.platform=='win32' or os.getenv('DISPLAY'),'Interface Tk')
+    def test_consulta_e_captura_sem_perder_filtros(self):
+        import tkinter as tk
+        from tkinter import ttk
+        from painel_avalon import AvalonPanel
+        with TemporaryDirectory() as d:
+            root=tk.Tk()
+            p=AvalonPanel(root,ttk.Frame(root),d)
+            try:
+                p.open();root.update_idletasks()
+                p.blue_only();self.assertEqual(len(p.tree.get_children()),222)
+                # Um destino sem baú azul ainda pode ser exibido sem retirar o filtro.
+                target=next(k for k,row in self.base.items() if row['chests']['blue']==0)
+                p.cache[target]=Image.new('RGB',(20,20))
+                p.show_portal(target)
+                self.assertEqual(p.selected,target)
+                self.assertEqual(p.content.get(),'Baú Azul')
+                self.assertEqual(len(p.tree.get_children()),222)
+                # N com título exato e crop calibrado salva sem modal.
+                image=Image.new('RGB',(800,600),(50,60,70))
+                cal=Calibration.make(image.size,(.2,.8,.8,.9),(.1,.1,.9,.8))
+                key='ouyosaoeuam';p.auto_pending=(image,cal)
+                p.finish_auto_capture('Ouyos-Aoeuam',None)
+                self.assertTrue(p.archive.has(key))
+                self.assertEqual(av.safe_image(p.archive.path(key)).size,(640,420))
+                p.auto_pending=(image,cal)
+                p.finish_auto_capture('Novo-Mapa',None)
+                self.assertEqual(len(p.drafts.keys()),1)
+                p.review_draft()
+                self.assertEqual(p.capture_name,'Novo-Mapa')
+                self.assertIsNotNone(p.pending)
+                with patch('painel_avalon.simpledialog.askstring',return_value='Novo-Mapa'):
+                    p.save_capture()
+                self.assertTrue(p.archive.has('novomapa'))
+                self.assertEqual(len(p.drafts.keys()),0)
+            finally:
+                p.shutdown();root.destroy()

@@ -3153,6 +3153,7 @@ class App(tk.Tk):
         if hasattr(self,'update_panel'):
             if self.update_panel.on_close():return
             self.update_panel.cancel.set()
+        if hasattr(self,'avalon_panel'):self.avalon_panel.shutdown()
         self.capture.stop();_CANCEL.set();self.icon_pool.shutdown(wait=False,cancel_futures=True);self.destroy()
     def confirm_capture(self):
         city=self.capture_city.get();self.capture.set_context(self.cfg['servidor'],city if city in CITIES else None);self.capture.start()
