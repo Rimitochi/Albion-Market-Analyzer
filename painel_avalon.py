@@ -45,7 +45,10 @@ class AvalonPanel:
         self.last_hover_digest=None
         self.monitor_checked=False
         self.button=ttk.Button(side,text='Mapas • Avalon',style='Nav.TButton',command=self.open)
-        self.button.pack(fill='x',pady=2,before=app.catnav)
+        categories=getattr(app,'catnav',None)
+        if categories is not None and categories.master==side and categories.winfo_manager()=='pack':
+            self.button.pack(fill='x',pady=2,before=categories)
+        else:self.button.pack(fill='x',pady=2)
 
     def open(self):
         if self.window is not None:
@@ -78,7 +81,7 @@ class AvalonPanel:
             f=ttk.Frame(line);f.pack(side='left',fill='x',padx=(0,8))
             ttk.Label(f,text=label).pack(anchor='w')
             box=ttk.Entry(f,textvariable=var,width=width) if values is None else ttk.Combobox(f,textvariable=var,values=values,width=width,state='readonly')
-            box.pack(fill='x');var.trace_add('write',lambda *_:self.schedule_filter())
+            box.pack(fill='x');var.trace_add('write',lambda *_:self.schedule_filter() if values is None else self.refresh())
         self.resource_options={'Todos':'Todos',**{v:k for k,v in av.RESOURCES.items()}}
         self.content_options={'Todos':'Todos','Com imagem local':'Com imagem local','Sem imagem local':'Sem imagem local',
                               **{'Baú '+v:k for k,v in av.CHESTS.items()},**{'DG '+v:k for k,v in av.DUNGEONS.items()},

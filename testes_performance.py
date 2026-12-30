@@ -56,13 +56,14 @@ class Performance(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d, patch.multiple(m,ROOT=Path(d),CONFIG=Path(d)/'config.json',CACHE_DB=Path(d)/'cache.db'),patch.object(m.App,'request_tree_icon'),patch.object(m.App,'request_icon'),patch.object(m.IntegratedCapture,'start'),patch.object(m.App,'restore_snapshot'):
             app=m.App()
             try:
-                app.geometry('1080x640')
+                app.geometry('1080x640+0+0');app.deiconify();app.update()
                 app.rows=rows*60
                 app.last_cfg=cfg;app.last_prices=prices
                 app.refresh()
-                app.update_idletasks()
+                app.update();app.update_idletasks()
                 button=app.avalon_panel.button
-                self.assertTrue(button.winfo_ismapped())
+                self.assertEqual(button.winfo_manager(),'pack')
+                self.assertTrue(button.winfo_ismapped(),f'root={app.winfo_ismapped()} geom={app.geometry()} side={button.master.winfo_geometry()} button={button.winfo_geometry()} order={button.master.pack_slaves()}')
                 self.assertLess(button.winfo_y()+button.winfo_height(),button.master.winfo_height())
                 self.assertLess(button.master.pack_slaves().index(button),button.master.pack_slaves().index(app.catnav))
                 self.assertEqual(len(app.visible),100)
@@ -70,9 +71,9 @@ class Performance(unittest.TestCase):
                 left=app._viewport_key[2]
                 self.assertLess(len(left),len(app.cols))
                 self.assertLess(len(app.table.find_all()),1500)
-                app.table.yview_moveto(1);app.update_idletasks()
+                app.table.yview_moveto(1);app.update();app.update_idletasks()
                 self.assertEqual(app._viewport_key[1],100)
-                app.scroll_x('moveto',1);app.update_idletasks()
+                app.scroll_x('moveto',1);app.update();app.update_idletasks()
                 self.assertNotEqual(app._viewport_key[2],left)
                 self.assertIn(app.cols[-1][0],app._viewport_key[2])
                 app.avalon_panel.open();app.update_idletasks()

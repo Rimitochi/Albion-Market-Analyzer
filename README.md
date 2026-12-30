@@ -131,7 +131,7 @@ para a atividade (Avalon, masmorra, mundo aberto, etc.).
   com a duração até a última leitura. Não há leitura de memória, captura
   adicional de pacotes, nem comandos enviados ao jogo para este módulo.
 
-## Navegação e desempenho (Auto 24)
+## Navegação e desempenho
 
 **Mapas • Avalon** e **Fama • sessões** ficam antes da árvore de categorias;
 também podem ser abertos no menu **Ferramentas**. Os botões laterais são mais
