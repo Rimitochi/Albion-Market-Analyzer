@@ -473,6 +473,8 @@ CACHE_DB=ROOT/'mercado_v47.sqlite3'
 CACHE_TTL={'prices':5*3600,'history':6*3600,'orderbook':5*3600}
 EMPTY_CACHE_TTL=300
 _CACHE_LOCK=threading.Lock()
+_SCHEMA_LOCK=threading.Lock()
+_SCHEMA_READY={}
 _RATE_LOCK=threading.Lock()
 _REQUESTS=deque()
 _BLOCK_UNTIL=0.0
@@ -489,23 +491,32 @@ def wait_cancel(seconds):
 
 def db_connect():
     conn=sqlite3.connect(CACHE_DB,timeout=15)
-    conn.execute('PRAGMA journal_mode=WAL')
-    conn.execute('CREATE TABLE IF NOT EXISTS responses (scope TEXT, uid TEXT, fetched REAL, data BLOB, PRIMARY KEY(scope,uid))')
-    conn.execute('CREATE TABLE IF NOT EXISTS snapshots (name TEXT PRIMARY KEY, data BLOB)')
-    conn.execute('CREATE TABLE IF NOT EXISTS last_quotes (server TEXT, uid TEXT, city TEXT, field TEXT, stamp TEXT, ts REAL, price REAL, PRIMARY KEY(server,uid,city,field))')
-    conn.execute('CREATE TABLE IF NOT EXISTS quote_origins (server TEXT, uid TEXT, city TEXT, field TEXT, stamp TEXT, price REAL, source TEXT, PRIMARY KEY(server,uid,city,field))')
-    conn.execute('CREATE TABLE IF NOT EXISTS undated_quotes (server TEXT, uid TEXT, city TEXT, field TEXT, price REAL, source TEXT, PRIMARY KEY(server,uid,city,field))')
-    conn.execute('CREATE TABLE IF NOT EXISTS ama_capture_orders (server TEXT,oid TEXT,uid TEXT,city TEXT,quality INTEGER,side TEXT,price REAL,amount INTEGER,expiry REAL,seen REAL,city_source TEXT,PRIMARY KEY(server,oid))')
-    conn.execute('CREATE INDEX IF NOT EXISTS ama_capture_uid ON ama_capture_orders(server,uid)')
-    conn.execute('CREATE TABLE IF NOT EXISTS ama_capture_history (server TEXT,oid TEXT,uid TEXT,city TEXT,quality INTEGER,side TEXT,price REAL,amount INTEGER,expiry REAL,seen REAL,city_source TEXT,PRIMARY KEY(server,oid,seen))')
-    conn.execute('CREATE INDEX IF NOT EXISTS ama_capture_history_seen ON ama_capture_history(server,seen DESC)')
-    conn.execute('CREATE TABLE IF NOT EXISTS ama_quality_quotes (server TEXT,uid TEXT,city TEXT,quality INTEGER,field TEXT,price REAL,stamp TEXT,ts REAL,source TEXT,PRIMARY KEY(server,uid,city,quality,field))')
-    conn.execute('CREATE TABLE IF NOT EXISTS ama_auto_purchases (session TEXT,token TEXT,server TEXT,city TEXT,uid TEXT,quality INTEGER,qty INTEGER,raw INTEGER,oid TEXT,seen REAL,source TEXT,PRIMARY KEY(session,token))')
-    conn.execute('CREATE TABLE IF NOT EXISTS ama_auto_chests (server TEXT,city TEXT,guid TEXT,seen REAL,slots TEXT,PRIMARY KEY(server,city,guid))')
-    conn.execute('CREATE INDEX IF NOT EXISTS ama_auto_chests_latest ON ama_auto_chests(server,seen DESC)')
-    conn.execute('CREATE TABLE IF NOT EXISTS ama_auto_sessions (session TEXT PRIMARY KEY,server TEXT,started REAL,operation TEXT)')
-    hist.setup(conn)
-    return conn
+    try:
+        path=Path(CACHE_DB).resolve()
+        st=path.stat();identity=(st.st_dev,st.st_ino,st.st_ctime_ns if not st.st_ino else 0)
+        with _SCHEMA_LOCK:
+            if _SCHEMA_READY.get(path)!=identity:
+                conn.execute('PRAGMA journal_mode=WAL')
+                conn.execute('CREATE TABLE IF NOT EXISTS responses (scope TEXT, uid TEXT, fetched REAL, data BLOB, PRIMARY KEY(scope,uid))')
+                conn.execute('CREATE TABLE IF NOT EXISTS snapshots (name TEXT PRIMARY KEY, data BLOB)')
+                conn.execute('CREATE TABLE IF NOT EXISTS last_quotes (server TEXT, uid TEXT, city TEXT, field TEXT, stamp TEXT, ts REAL, price REAL, PRIMARY KEY(server,uid,city,field))')
+                conn.execute('CREATE TABLE IF NOT EXISTS quote_origins (server TEXT, uid TEXT, city TEXT, field TEXT, stamp TEXT, price REAL, source TEXT, PRIMARY KEY(server,uid,city,field))')
+                conn.execute('CREATE TABLE IF NOT EXISTS undated_quotes (server TEXT, uid TEXT, city TEXT, field TEXT, price REAL, source TEXT, PRIMARY KEY(server,uid,city,field))')
+                conn.execute('CREATE TABLE IF NOT EXISTS ama_capture_orders (server TEXT,oid TEXT,uid TEXT,city TEXT,quality INTEGER,side TEXT,price REAL,amount INTEGER,expiry REAL,seen REAL,city_source TEXT,PRIMARY KEY(server,oid))')
+                conn.execute('CREATE INDEX IF NOT EXISTS ama_capture_uid ON ama_capture_orders(server,uid)')
+                conn.execute('CREATE TABLE IF NOT EXISTS ama_capture_history (server TEXT,oid TEXT,uid TEXT,city TEXT,quality INTEGER,side TEXT,price REAL,amount INTEGER,expiry REAL,seen REAL,city_source TEXT,PRIMARY KEY(server,oid,seen))')
+                conn.execute('CREATE INDEX IF NOT EXISTS ama_capture_history_seen ON ama_capture_history(server,seen DESC)')
+                conn.execute('CREATE TABLE IF NOT EXISTS ama_quality_quotes (server TEXT,uid TEXT,city TEXT,quality INTEGER,field TEXT,price REAL,stamp TEXT,ts REAL,source TEXT,PRIMARY KEY(server,uid,city,quality,field))')
+                conn.execute('CREATE TABLE IF NOT EXISTS ama_auto_purchases (session TEXT,token TEXT,server TEXT,city TEXT,uid TEXT,quality INTEGER,qty INTEGER,raw INTEGER,oid TEXT,seen REAL,source TEXT,PRIMARY KEY(session,token))')
+                conn.execute('CREATE TABLE IF NOT EXISTS ama_auto_chests (server TEXT,city TEXT,guid TEXT,seen REAL,slots TEXT,PRIMARY KEY(server,city,guid))')
+                conn.execute('CREATE INDEX IF NOT EXISTS ama_auto_chests_latest ON ama_auto_chests(server,seen DESC)')
+                conn.execute('CREATE TABLE IF NOT EXISTS ama_auto_sessions (session TEXT PRIMARY KEY,server TEXT,started REAL,operation TEXT)')
+                hist.setup(conn)
+                conn.commit()
+                _SCHEMA_READY[path]=identity
+        return conn
+    except BaseException:
+        conn.close();raise
 
 @contextmanager
 def db_session():
@@ -1471,6 +1482,20 @@ class IntegratedCapture:
             return selected
     def unique_count(self,server):
         with self.lock:return len({u for srv,u,q in self.unique if srv==server})
+    def ui_snapshot(self,server):
+        if not self.lock.acquire(blocking=False):return None
+        try:
+            if server!=self.server:return None
+            a=self.actions;a.expire_purchases(time.time())
+            changed={u for srv,u,q in self.changed if srv==server}
+            self.changed={k for k in self.changed if k[0]!=server}
+            return (self.context,self.location_source,self.enabled,
+                    self.status,self.packets,self.count,self.last,self.rejected,self.reader.encrypted,
+                    len({u for srv,u,q in self.unique if srv==server}),changed,
+                    a.rev,getattr(a,'trade_revision',0),a.chest_state,
+                    a.candidate_chest if a.context and a.context[0]==server else None)
+        finally:self.lock.release()
+
     def start(self):
         if self.thread and self.thread.is_alive():return
         self.stop_event.clear();self.thread=threading.Thread(target=self.run,daemon=True);self.thread.start()
@@ -1503,8 +1528,13 @@ class IntegratedCapture:
                     if context is None:self.rejected+=len(orders);return
                     try:
                         for e in orders:self.actions.offer(self.action_flow,e,time.time())
-                        changed=set();n=store_local_orders(context[0],orders,context[1],changed=changed);self.changed.update(changed);self.unique.update(changed);self.count+=n;self.rejected+=len(orders)-n;self.last=time.time() if n else self.last
-                    except Exception as ex:self.status='Erro local: '+str(ex)[:140]
+                    except Exception as ex:self.status='Erro local: '+str(ex)[:140];return
+                try:
+                    changed=set();n=store_local_orders(context[0],orders,context[1],changed=changed)
+                    with self.lock:
+                        self.changed.update(changed);self.unique.update(changed);self.count+=n;self.rejected+=len(orders)-n;self.last=time.time() if n else self.last
+                except Exception as ex:
+                    with self.lock:self.status='Erro local: '+str(ex)[:140]
             with self.lock:self.status='Escutando UDP 5056; identificação automática de cidade'
             while not self.stop_event.is_set():sniff(iface=ifaces,filter='udp port 5056',store=False,timeout=1,prn=packet)
             with self.lock:self.status='Captura parada'
@@ -1989,17 +2019,19 @@ def affected_products(recipes,changed):
     return affected.intersection(recipes)
 
 
-def live_merge(cfg,previous,changed):
+def live_merge(cfg,previous,changed,check_expiry=True):
     # Só os registros efetivamente observados são usados. Não renova histórico,
     # não busca API e não promove uma página parcial a livro de ofertas.
     prices=dict(previous);changed=set(changed);touch=set(changed)
-    for (uid,city),p in previous.items():
-        for f in LOCAL_FIELDS:
-            if p.get(f) and not recent(p.get(f+'_date'),cfg['idade_max_horas']):touch.add(uid)
-            obs=p.get('display_quotes',{}).get(f,{})
-            if p.get(f) and obs.get('expiry') is not None and obs['expiry']<=time.time():touch.add(uid)
-    for (uid,city),p in previous.items():
-        if any(v.get(f) and (not recent(v.get(f+'_date'),cfg['idade_max_horas']) or (v.get('display_quotes',{}).get(f,{}).get('expiry') or math.inf)<=time.time()) for v in p.get('quality_quotes',{}).values() for f in LOCAL_FIELDS):touch.add(uid)
+    if check_expiry:
+        for (uid,city),p in previous.items():
+            for f in LOCAL_FIELDS:
+                if p.get(f) and not recent(p.get(f+'_date'),cfg['idade_max_horas']):touch.add(uid)
+                obs=p.get('display_quotes',{}).get(f,{})
+                if p.get(f) and obs.get('expiry') is not None and obs['expiry']<=time.time():touch.add(uid)
+        for (uid,city),p in previous.items():
+            if any(v.get(f) and (not recent(v.get(f+'_date'),cfg['idade_max_horas']) or (v.get('display_quotes',{}).get(f,{}).get('expiry') or math.inf)<=time.time()) for v in p.get('quality_quotes',{}).values() for f in LOCAL_FIELDS):touch.add(uid)
+    if not touch:return previous,touch
     allowed=set(CITIES)
     local=local_price_records({**cfg,'cidades_compra':CITIES,'cidades_venda':CITIES},touch)
     for uid in touch:
@@ -2020,11 +2052,10 @@ def live_merge(cfg,previous,changed):
                 else:
                     display.pop(f,None);p[f]=0;p[f+'_date']=None
             p.update(display_quotes=display,external_quotes=external,local_quotes=loc);prices[key]=p
-    subset={k:p for k,p in prices.items() if k[0] in touch}
+    subset={(uid,c):prices[uid,c] for uid in touch for c in CITIES if (uid,c) in prices}
     refs={k:p['reference'] for k,p in subset.items() if p.get('reference') and p.get('reference_source')=='Histórico local (7 dias)'}
     validate_prices(subset,refs)
-    for k in list(prices):
-        if k[0] in touch:prices[k]=dict(prices[k])
+    for k in subset:prices[k]=dict(prices[k])
     attach_quality_prices(cfg,prices,touch)
     return prices,touch
 
@@ -2818,7 +2849,7 @@ class App(tk.Tk):
         style.configure('TLabel',background='#d8b995',foreground='#3b2a1e');style.configure('Wood.TLabel',background='#48362a',foreground='#f2d6a6')
         style.configure('TLabelframe',background='#d8b995',borderwidth=2,relief='groove');style.configure('TLabelframe.Label',background='#d8b995',foreground='#563820',font=(UI_FONT,10,'bold'))
         style.configure('TButton',background='#e2c399',foreground='#392719',padding=(9,5),borderwidth=2,relief='raised');style.map('TButton',background=[('disabled','#b9a78c'),('pressed','#b28c55'),('active','#f3d8a5')],foreground=[('disabled','#766858')])
-        style.configure('Nav.TButton',padding=(15,10),anchor='w',background='#69503a',foreground='#f2d6a6',lightcolor='#9b7851',darkcolor='#38271e');style.map('Nav.TButton',background=[('active','#82603f'),('pressed','#9a794e')],foreground=[('active','#fff0cc')])
+        style.configure('Nav.TButton',padding=(12,5),anchor='w',background='#69503a',foreground='#f2d6a6',lightcolor='#9b7851',darkcolor='#38271e');style.map('Nav.TButton',background=[('active','#82603f'),('pressed','#9a794e')],foreground=[('active','#fff0cc')])
         style.configure('Active.Nav.TButton',background='#9a7134',foreground='#fff1cc',bordercolor='#d0a65e',lightcolor='#e0bd79',darkcolor='#60431f');style.map('Active.Nav.TButton',background=[('active','#b58c4c')],foreground=[('active','#fff7df')])
         style.configure('Market.TButton',background='#8b2923',foreground='#fff1ca',bordercolor='#4b382d',lightcolor='#c56e51',darkcolor='#572219',font=(UI_FONT,10,'bold'));style.map('Market.TButton',background=[('active','#a93b2c'),('disabled','#b9a78c')],foreground=[('active','#fff3cd'),('disabled','#766858')])
         style.configure('TEntry',fieldbackground='#f4dfbd',foreground='#3b2a1e',insertcolor='#3b2a1e',padding=4);style.configure('TCombobox',fieldbackground='#f0d3a8',foreground='#3b2a1e',arrowcolor='#60452f',padding=3);style.map('TCombobox',fieldbackground=[('readonly','#f0d3a8')],foreground=[('readonly','#3b2a1e')],selectbackground=[('readonly','#f0d3a8')],selectforeground=[('readonly','#3b2a1e')])
@@ -2827,13 +2858,13 @@ class App(tk.Tk):
         style.configure('TCheckbutton',background='#d8b995',foreground='#3b2a1e');style.map('TCheckbutton',background=[('active','#e6caa3')]);style.configure('TScrollbar',background='#9c8263',arrowcolor='#3c3026');style.configure('TProgressbar',background='#9b742f',troughcolor='#b49a78')
         style.configure('Title.TLabel',font=(UI_FONT,17,'bold'),foreground='#54351d')
         shell=ttk.Frame(self,padding=8,style='Shell.TFrame');shell.pack(fill='both',expand=True)
-        side=ttk.Frame(shell,padding=(4,8),style='Wood.TFrame');side.pack(side='left',fill='y',padx=(0,8));ttk.Label(side,text='ALBION',style='Wood.TLabel',font=(UI_FONT,18,'bold')).pack(anchor='w');ttk.Label(side,text='MARKET ANALYZER / V5.1.7',style='Wood.TLabel',font=(UI_FONT,9)).pack(anchor='w',pady=(0,18))
+        side=ttk.Frame(shell,padding=(4,8),style='Wood.TFrame');side.pack(side='left',fill='y',padx=(0,8));ttk.Label(side,text='ALBION',style='Wood.TLabel',font=(UI_FONT,18,'bold')).pack(anchor='w');ttk.Label(side,text='MARKET ANALYZER / V5.1.7',style='Wood.TLabel',font=(UI_FONT,9)).pack(anchor='w',pady=(0,8))
         self.host=ttk.Frame(shell);self.host.pack(side='left',fill='both',expand=True);self.pages={};self.navbuttons={}
         self.page=ttk.Frame(self.host,padding=8);self.settings=ttk.Frame(self.host,padding=12);self.daily=ttk.Frame(self.host,padding=12)
         for name,page in [('Mercado',self.page),('Configurações',self.settings),('Bônus diário',self.daily)]:
             self.pages[name]=page;button=ttk.Button(side,text=name,style='Nav.TButton',command=lambda n=name:self.show_page(n));button.pack(fill='x',pady=2);self.navbuttons[name]=button
         self.catnav=ttk.LabelFrame(side,text='Categorias',padding=4);self.catnav.pack(fill='both',expand=True,pady=(16,0))
-        self.category_tree=ttk.Treeview(self.catnav,show='tree',selectmode='browse',height=20);self.category_tree.column('#0',width=235,stretch=False);self.category_tree.pack(side='left',fill='both',expand=True)
+        self.category_tree=ttk.Treeview(self.catnav,show='tree',selectmode='browse',height=7);self.category_tree.column('#0',width=235,stretch=False);self.category_tree.pack(side='left',fill='both',expand=True)
         ns=ttk.Scrollbar(self.catnav,orient='vertical',command=self.category_tree.yview);ns.pack(side='right',fill='y');self.category_tree.configure(yscrollcommand=ns.set)
         self.category_tree.insert('','end',iid='all',text='Todas as categorias');groups={}
         for key,(group,label,_,_) in FAMILIES.items():
@@ -2881,8 +2912,8 @@ class App(tk.Tk):
         frame=ttk.Frame(self.page);frame.pack(fill='both',expand=True);frame.rowconfigure(1,weight=1);frame.columnconfigure(0,weight=1)
         self.header=tk.Canvas(frame,height=38,bg='#60462f',highlightthickness=0);self.header.grid(row=0,column=0,sticky='ew')
         self.table=tk.Canvas(frame,bg='#d6b895',highlightthickness=0);self.table.grid(row=1,column=0,sticky='nsew')
-        sy=ttk.Scrollbar(frame,orient='vertical',command=self.table.yview);sy.grid(row=1,column=1,sticky='ns');self.table.configure(yscrollcommand=sy.set)
-        sx=ttk.Scrollbar(frame,orient='horizontal',command=self.scroll_x);sx.grid(row=2,column=0,sticky='ew');self.table.configure(xscrollcommand=sx.set)
+        sy=ttk.Scrollbar(frame,orient='vertical',command=self.table.yview);sy.grid(row=1,column=1,sticky='ns');self.table.configure(yscrollcommand=lambda a,b:(sy.set(a,b),self.schedule_viewport()))
+        sx=ttk.Scrollbar(frame,orient='horizontal',command=self.scroll_x);sx.grid(row=2,column=0,sticky='ew');self.table.configure(xscrollcommand=lambda a,b:(sx.set(a,b),self.schedule_viewport()))
         tools=ttk.Frame(self.page);tools.pack(fill='x',before=frame,pady=(0,4))
         self.clear_sheet_button=ttk.Button(tools,text='Limpar filtros das colunas',command=self.reset_sheet)
         self.clear_sheet_button.pack(side='left')
@@ -2892,7 +2923,7 @@ class App(tk.Tk):
             ttk.Checkbutton(tools,text=title,variable=var,command=self.refresh).pack(side='left',padx=4)
         self.sheet_status=tk.StringVar(value='Clique no título de uma coluna para filtrar ou ordenar.')
         ttk.Label(tools,textvariable=self.sheet_status).pack(side='left',padx=8)
-        self.total_width=sum(c[2] for c in self.cols);self.row_h=57;self.draw_header();self.header.bind('<Motion>',self.header_hover);self.header.bind('<Button-1>',self.header_click);self.header.bind('<Button-3>',self.header_click);self.header.bind('<Leave>',lambda e:self.hide_tip());self.table.bind('<Double-1>',self.detail);self.table.bind('<Button-1>',self.click_cell);self.table.bind('<MouseWheel>',lambda e:self.table.yview_scroll(-int(e.delta/120),'units'));self.table.bind('<Button-4>',lambda e:self.table.yview_scroll(-3,'units'));self.table.bind('<Button-5>',lambda e:self.table.yview_scroll(3,'units'))
+        self.total_width=sum(c[2] for c in self.cols);self.row_h=57;self._viewport_key=None;self._viewport_job=None;self.table.bind('<Configure>',lambda e:self.schedule_viewport());self.table.bind('<Map>',lambda e:self.schedule_viewport());self.draw_header();self.header.bind('<Motion>',self.header_hover);self.header.bind('<Button-1>',self.header_click);self.header.bind('<Button-3>',self.header_click);self.header.bind('<Leave>',lambda e:self.hide_tip());self.table.bind('<Double-1>',self.detail);self.table.bind('<Button-1>',self.click_cell);self.table.bind('<MouseWheel>',lambda e:self.table.yview_scroll(-int(e.delta/120),'units'));self.table.bind('<Button-4>',lambda e:self.table.yview_scroll(-3,'units'));self.table.bind('<Button-5>',lambda e:self.table.yview_scroll(3,'units'))
         foot=ttk.Frame(self.page);foot.pack(fill='x',pady=8);self.page_label=tk.StringVar(value='Página 1 / 1');self.page_input=tk.StringVar(value='1')
         self.first_btn=ttk.Button(foot,text='|<',width=4,command=lambda:self.go_page(0));self.first_btn.pack(side='left');self.prev_btn=ttk.Button(foot,text='< Anterior',command=lambda:self.go_page(self.page_index-1));self.prev_btn.pack(side='left',padx=4);ttk.Label(foot,textvariable=self.page_label).pack(side='left',padx=8);self.next_btn=ttk.Button(foot,text='Próxima >',command=lambda:self.go_page(self.page_index+1));self.next_btn.pack(side='left');self.last_btn=ttk.Button(foot,text='>|',width=4,command=lambda:self.go_page(self.page_count()-1));self.last_btn.pack(side='left',padx=4);ttk.Entry(foot,textvariable=self.page_input,width=5).pack(side='left',padx=(10,3));ttk.Button(foot,text='Ir',width=4,command=self.jump_page).pack(side='left')
         ttk.Label(foot,text='Encantamento:').pack(side='left',padx=(12,3));ttk.Combobox(foot,textvariable=self.enchant_filter,values=['Todos','.0','.1','.2','.3','.4'],state='readonly',width=7).pack(side='left');self.enchant_filter.trace_add('write',lambda *a:self.schedule_refresh())
@@ -2900,11 +2931,12 @@ class App(tk.Tk):
         ttk.Label(foot,text='Base:').pack(side='left',padx=(12,3));ttk.Combobox(foot,textvariable=self.depth_filter,values=['Todas','Com ofertas','Livro observado','Compra observada','Captura parcial','Compra parcial','Estimado','Simulação','Não verificado','Informativo'],state='readonly',width=17).pack(side='left');self.depth_filter.trace_add('write',lambda *a:self.schedule_refresh())
         ttk.Label(foot,text='100 por página • Qtd.: editar • Valores: detalhes').pack(side='right')
         ttk.Button(control,text='Colunas ▾',command=self.open_column_menu).pack(side='right',padx=3);ttk.Button(control,text='Saiba mais',command=self.selected_detail).pack(side='right');ttk.Button(control,text='Fontes',command=self.show_sources).pack(side='right',padx=3)
-        self.details_page=ttk.Frame(self.host,padding=12);self.details_button=ttk.Button(side,text='Detalhes da operação',style='Nav.TButton',command=lambda:self.show_page('Detalhes'));self.detail_row=None;self.quantity_editor=None;self.local_pending=set();self.local_running=False;self.last_volumes=None;self.live_seed=True;self.live_last=0
+        self.details_page=ttk.Frame(self.host,padding=12);self.details_button=ttk.Button(side,text='Detalhes da operação',style='Nav.TButton',command=lambda:self.show_page('Detalhes'));self.detail_row=None;self.quantity_editor=None;self.local_pending=set();self.local_running=False;self.last_volumes=None;self.live_seed=True;self.live_last=0;self.live_expired_at=0
         self.capture=IntegratedCapture();self.capture.configure_region(self.cfg['servidor']);self.capture_city=tk.StringVar(value='Automática');self.capture_status=tk.StringVar(value='Captura AMA: aguardando identificação automática da cidade')
         capturebar=ttk.Frame(self.page);capturebar.pack(fill='x',before=control,pady=2)
         ttk.Label(capturebar,text='Cidade / mercado:').pack(side='left');self.capture_selector=ttk.Combobox(capturebar,textvariable=self.capture_city,values=['Automática']+CITIES,state='readonly',width=19);self.capture_selector.pack(side='left',padx=4);self.capture_selector.bind('<<ComboboxSelected>>',lambda e:self.confirm_capture())
         self.capture_toggle=ttk.Button(capturebar,text='Pausar',command=self.toggle_capture);self.capture_toggle.pack(side='left',padx=3);ttk.Button(capturebar,text='Registros locais',command=self.show_local).pack(side='left',padx=3)
+        self.live_enabled=tk.BooleanVar(value=True);ttk.Checkbutton(capturebar,text='Recalcular ao vivo',variable=self.live_enabled).pack(side='left',padx=6)
         ttk.Label(self.page,textvariable=self.capture_status,wraplength=1050).pack(fill='x',before=control,pady=(0,3));self.after(700,self.capture.start);self.after(1500,self.capture_tick)
         from types import SimpleNamespace
         api=SimpleNamespace(db_session=db_session, CITIES=CITIES, CITY_LABEL=CITY_LABEL, UI_FONT=UI_FONT,
@@ -2914,10 +2946,12 @@ class App(tk.Tk):
         self.avalon_panel=AvalonPanel(self,side,ROOT)
         from painel_fama import FamePanel
         self.fame_panel=FamePanel(self,side,ROOT)
+        # Acesso alternativo mesmo em telas pequenas ou com escala elevada.
+        menu=tk.Menu(self);tools_menu=tk.Menu(menu,tearoff=False);tools_menu.add_command(label='Mapas de Avalon',command=self.avalon_panel.open);tools_menu.add_command(label='Fama - sessões',command=self.fame_panel.open);menu.add_cascade(label='Ferramentas',menu=tools_menu);self.configure(menu=menu)
         self.build_auto_chest(side);self.build_system_diagnostics(side);self.update_panel=UpdatePanel(self,side,ROOT);self.build_settings();self.build_daily_tab(None);self.show_page('Mercado');self.render_page();self.after(100,self.poll);self.after(100,self.poll_icons);self.after(150,self.restore_snapshot)
         if self.unknown_bonuses:self.after(200,lambda:messagebox.showwarning('Bônus antigos','Categorias antigas não reconhecidas: '+', '.join(self.unknown_bonuses)))
     def build_auto_chest(self,side):
-        self.auto_session=None;self.auto_key=None;self.auto_purchase_tree=None;self.auto_last_rev=-1;self.auto_last_refresh=0;self.auto_chest_stamp=None;self.auto_query_seen=None;self.auto_query_retry_at=0;self.auto_query_busy=False;self.auto_chest_repaint=False;self.auto_started_at=time.time();self.auto_query_data={};self.auto_chest_busy=False;self.auto_chest_queue=queue.Queue();self.auto_chest_generation=0
+        self.auto_session=None;self.auto_key=None;self.auto_purchase_tree=None;self.auto_last_rev=-1;self.auto_last_refresh=0;self.auto_chest_stamp=None;self.auto_query_seen=None;self.auto_query_retry_at=0;self.auto_query_busy=False;self.auto_chest_repaint=False;self.auto_started_at=time.time();self.auto_query_data={};self.auto_chest_busy=False;self.auto_chest_queue=queue.Queue();self.auto_chest_generation=0;self._saved_chests={};self._chest_candidate=None;self._chest_read_busy=False;self._chest_read_due=0;self._chest_candidate_server=None
         self.chest_page=ttk.Frame(self.host,padding=14);self.pages['Baú']=self.chest_page
         btn=ttk.Button(side,text='Baú • venda',style='Nav.TButton',command=lambda:self.show_page('Baú'));btn.pack(fill='x',pady=2,before=self.catnav);self.navbuttons['Baú']=btn
         ttk.Label(self.chest_page,text='Baú — três melhores destinos',style='Title.TLabel').pack(anchor='w')
@@ -2942,19 +2976,29 @@ class App(tk.Tk):
         for name,w in zip(cols,widths):t.heading(name,text=name);t.column(name,width=w,minwidth=65,anchor='w')
         t.tag_configure('odd',background='#f0d8b2');t.tag_configure('even',background='#e4c49c');t.enable_filters();return t
     def auto_chest_snapshot(self,srv):
-        saved=ama_last_chest(srv)
-        with self.capture.lock:
-            a=self.capture.actions;candidate=a.candidate_chest if a.context and a.context[0]==srv else None
+        saved=self._saved_chests.get(srv)
+        candidate=self._chest_candidate if self._chest_candidate_server==srv else None
         return candidate if candidate and (not saved or candidate[2]>saved[2]) else saved
+    def read_chest_async(self,srv):
+        if self._chest_read_busy:return
+        self._chest_read_busy=True
+        def work():
+            try:self.auto_chest_queue.put(('saved',0,srv,ama_last_chest(srv)))
+            except Exception as ex:self.auto_chest_queue.put(('saved_error',0,srv,str(ex)))
+        threading.Thread(target=work,daemon=True).start()
     def auto_chest_refresh(self,force=False):
         if self.auto_chest_busy:return
         srv=self.cfg['servidor'];snap=self.auto_chest_snapshot(srv);method=self.chest_method.get();cfg=dict(self.cfg);prices=getattr(self,'last_prices',{}) if getattr(self,'last_cfg',{}).get('servidor')==srv else {}
         if not snap:
-            self.chest_tree.clear_rows();self.chest_details.clear();self.chest_summary.set('0 itens');self.chest_note.set('Nenhum baú confirmado para esta região.');return
+            if srv not in self._saved_chests:
+                self.chest_note.set('Lendo o último baú salvo…');self.read_chest_async(srv);return
+            if self.auto_chest_stamp!=(srv,'empty'):
+                self.auto_chest_stamp=(srv,'empty');self.chest_tree.clear_rows();self.chest_details.clear();self.chest_summary.set('0 itens');self.chest_note.set('Nenhum baú confirmado para esta região.')
+            return
         city,guid,stamp,slots=snap
         extra=self.auto_query_data.get(srv);external_books=extra[1] if extra else None
         self.chest_note.set(('PRÉVIA: contêiner ainda não confirmado como baú. ' if guid.startswith('candidato:') else '')+f'Último conteúdo observado: {CITY_LABEL.get(city,city)} • {datetime.fromtimestamp(stamp).strftime("%d/%m %H:%M:%S")} • {len(slots)} espaços. Pode ter mudado; reabra para renovar.')
-        signature=(srv,guid,stamp,method,id(getattr(self,'last_prices',None)),id(extra),self.auto_last_rev)
+        signature=(srv,guid,stamp,method,id(getattr(self,'last_prices',None)),id(extra))
         if not force and signature==self.auto_chest_stamp:return
         self.auto_chest_stamp=signature;self.auto_chest_busy=True;self.auto_chest_generation+=1;gen=self.auto_chest_generation;names=dict(self.names)
         if extra:prices=ChainMap(extra[0],prices)
@@ -3020,8 +3064,10 @@ class App(tk.Tk):
         self.auto_purchase_tree=self.auto_table(parent,('Data e hora','Item','Qualidade','Cidade','Qtd.','Preço/un.','Gasto','Vínculo'),(155,220,100,105,65,110,115,180));self.auto_trade_signature=None;self.auto_purchase_refresh(True)
     def auto_purchase_refresh(self,force=False):
         if not self.auto_session or self.auto_purchase_tree is None or not self.auto_purchase_tree.winfo_exists():return
-        with self.capture.lock:
+        if not self.capture.lock.acquire(blocking=False):return
+        try:
             a=self.capture.actions;a.expire_purchases(time.time());status=a.purchase_state
+        finally:self.capture.lock.release()
         self.auto_purchase_status.set(status)
         if self.auto_trade_server!=self.cfg['servidor']:self.auto_purchase_profit.set('Região alterada. Feche os detalhes para iniciar outra operação.');return
         sig=(getattr(self.capture.actions,'trade_revision',0),id(getattr(self,'last_prices',None)),self.auto_session)
@@ -3052,20 +3098,27 @@ class App(tk.Tk):
         if not d:self.auto_purchase_profit.set('Destino planejado sem cotação válida para o lote. Nenhum lucro presumido.');return
         trans=cfg['transporte_un']*qty;profit=d['net']-total-trans
         self.auto_purchase_profit.set(f"Destino: {CITY_LABEL.get(d['city'],d['city'])} • venda líquida prevista: {money(d['net'],2)} • transporte configurado: {money(trans,2)}\nLucro previsto: {money(profit,2)} pratas • {d['note']}. Lucro realizado somente após venda efetiva.")
-    def auto_tick(self):
-        with self.capture.lock:
-            self.capture.actions.expire_purchases(time.time());rev=self.capture.actions.rev;status=self.capture.actions.chest_state
-        revision=getattr(self.capture.actions,'trade_revision',0)
-        if self.auto_page=='Histórico' and revision!=getattr(self,'ledger_revision',0):
+    def auto_tick(self,rev,revision,status,candidate):
+        srv=self.cfg['servidor'];self._chest_candidate=candidate;self._chest_candidate_server=srv
+        if self.auto_page=='Histórico' and revision!=getattr(self,'ledger_revision',0) and not _CACHE_LOCK.locked():
             try:
                 self.ledger.refresh()
                 self.ledger_revision=revision
             except sqlite3.Error as exc:
                 self.ledger.summary.set('Histórico temporariamente indisponível: '+str(exc))
-        self.chest_status.set(status)
+        if self.chest_status.get()!=status:self.chest_status.set(status)
         while True:
             try:kind,gen,srv,value=self.auto_chest_queue.get_nowait()
             except queue.Empty:break
+            if kind in ('saved','saved_error'):
+                self._chest_read_busy=False
+                if kind=='saved':
+                    old=self._saved_chests.get(srv)
+                    self._saved_chests[srv]=value
+                    if srv==self.cfg['servidor'] and (old!=value or self.auto_chest_stamp is None):
+                        self.auto_chest_repaint=True
+                else:self.chest_note.set('Leitura do baú indisponível; nova tentativa automática.')
+                continue
             if kind.startswith('query'):
                 self.auto_query_busy=False
                 if srv==self.cfg['servidor']:
@@ -3085,15 +3138,17 @@ class App(tk.Tk):
         if self.auto_chest_repaint and not self.auto_chest_busy:
             self.auto_chest_repaint=False;self.auto_chest_refresh(True)
         now=time.monotonic();changed=rev!=self.auto_last_rev;self.auto_last_rev=rev
+        if (changed or now>=self._chest_read_due) and not self._chest_read_busy:
+            self._chest_read_due=now+5;self.read_chest_async(self.cfg['servidor'])
         if changed or now-self.auto_last_refresh>=5:
             self.auto_last_refresh=now
             snap=self.auto_chest_snapshot(self.cfg['servidor'])
             self.auto_chest_refresh(force=False)
             if snap and snap[2]>=self.auto_started_at and any(u for u,i,q,n in snap[3]):
                 sig=(self.cfg['servidor'],snap[1],snap[2])
-                # Busy requests are deferred, never discarded because the tab is hidden or time elapsed.
                 if sig!=self.auto_query_seen and now>=self.auto_query_retry_at and self.auto_chest_query(snap):self.auto_query_seen=sig
-            if self.auto_session:self.auto_purchase_refresh(force=changed)
+        if self.auto_page=='Detalhes' and self.auto_session and not _CACHE_LOCK.locked():
+            self.auto_purchase_refresh(force=False)
 
     def build_system_diagnostics(self,side):
         page=ttk.Frame(self.host,padding=14);self.pages['Diagnóstico']=page
@@ -3169,26 +3224,32 @@ class App(tk.Tk):
     def capture_tick(self):
         if getattr(self,'_update_installing',False):
             self.after(1500,self.capture_tick);return
-        self.capture.configure_region(self.cfg['servidor']);ctx,source,enabled=self.capture.location_snapshot()
-        self.capture_city.set(ctx[1] if ctx else 'Automática');self.capture_toggle.configure(text='Pausar' if enabled else 'Retomar')
-        status,packets,n,last,rejected,enc=self.capture.snapshot()
+        frame=self.capture.ui_snapshot(self.cfg['servidor'])
+        if frame is None:
+            self.after(1500,self.capture_tick);return
+        ctx,source,enabled,status,packets,n,last,rejected,enc,unique,changes,rev,revision,chest_state,candidate=frame
+        city=ctx[1] if ctx else 'Automática'
+        if self.capture_city.get()!=city:self.capture_city.set(city)
+        self.capture_toggle.configure(text='Pausar' if enabled else 'Retomar')
         label=ctx[0]+' / '+CITY_LABEL.get(ctx[1],ctx[1]) if ctx else 'Sem cidade identificada'
-        self.capture_status.set(f'{label} • {source} | {packets} pacotes | {n} ofertas | {self.capture.unique_count(self.cfg["servidor"])} itens únicos | {rejected} ignoradas | {enc} mensagens cifradas | '+status)
-        self.local_pending.update(self.capture.take_changes(self.cfg['servidor']))
+        self.capture_status.set(f'{label} • {source} | {packets} pacotes | {n} ofertas | {unique} itens únicos | {rejected} ignoradas | {enc} mensagens cifradas | '+status)
+        self.local_pending.update(changes)
         if self.local_pending and self.last_volumes is None and not self.running:self.freshness.set('Captura salva • faça uma atualização completa para iniciar recálculos ao vivo')
-        try:self.auto_tick()
+        try:self.auto_tick(rev,revision,chest_state,candidate)
         except Exception as ex:self.chest_status.set('Acompanhamento indisponível: '+str(ex)[:140])
-        if not self.running and not self.local_running and not getattr(self,'auto_query_busy',False) and not getattr(self,'depth_running',False) and self.quantity_editor is None and self.last_volumes is not None and self.rows and getattr(self,'last_cfg',{}).get('servidor')==self.cfg['servidor'] and time.monotonic()-self.live_last>=4:
+        if self.live_enabled.get() and not self.running and not self.local_running and not getattr(self,'auto_query_busy',False) and not getattr(self,'depth_running',False) and self.quantity_editor is None and self.last_volumes is not None and self.rows and getattr(self,'last_cfg',{}).get('servidor')==self.cfg['servidor'] and time.monotonic()-self.live_last>=12:
             if self.local_pending or self.live_seed or time.monotonic()-self.live_last>=60:self.start_local_refresh()
         self.after(1500,self.capture_tick)
     def start_local_refresh(self):
         self.local_running=True;self.live_last=time.monotonic();changed=set(self.local_pending);self.local_pending.clear();seed=self.live_seed;self.live_seed=False
         cfg=dict(self.last_cfg);prices=self.last_prices;vols=self.last_volumes
+        check_expiry=seed or time.monotonic()-self.live_expired_at>=60
+        if check_expiry:self.live_expired_at=time.monotonic()
         def work():
             try:
                 recipes,_=catalog()
                 if seed:changed.update(u for u,c,q,f in local_price_records(cfg))
-                p,touched=live_merge(cfg,prices,changed);touched={u for u in touched if any(any(p.get((u,c),{}).get(f)!=prices.get((u,c),{}).get(f) for f in ('display_quotes','sell_price_min','buy_price_max','sell_price_min_state','buy_price_max_state','reference','quality_quotes')) for c in CITIES)};targets=affected_products(recipes,touched)
+                p,touched=live_merge(cfg,prices,changed,check_expiry=check_expiry);touched={u for u in touched if any(any(p.get((u,c),{}).get(f)!=prices.get((u,c),{}).get(f) for f in ('display_quotes','sell_price_min','buy_price_max','sell_price_min_state','buy_price_max_state','reference','quality_quotes')) for c in CITIES)};targets=affected_products(recipes,touched)
                 rows=analyze(cfg,recipes,p,vols,targets=sorted(targets)) if targets else []
                 if rows and changed:
                     # Only local snapshots, no API request during capture.
@@ -3203,17 +3264,31 @@ class App(tk.Tk):
         ttk.Label(win,text='Cidade detectada automaticamente por mudança de região ou mercado identificado. Sem identificação, nenhuma cidade é presumida. Dados locais não são enviados a ninguém.').pack(anchor='w',padx=8,pady=6)
         history=tk.BooleanVar(value=False);ttk.Checkbutton(win,text='Mostrar histórico de observações (inclui preços anteriores)',variable=history).pack(anchor='w',padx=8)
         text=tk.Text(win,wrap='none',bg='#f0d8b2',fg='#392719');text.pack(fill='both',expand=True,padx=8,pady=4)
+        result=queue.Queue();busy=[False]
         def update():
             if not win.winfo_exists():return
             try:
-                with _CACHE_LOCK,db_session() as db:
-                    tab='ama_capture_history' if history.get() else 'ama_capture_orders'
-                    rows=db.execute('SELECT uid,city,quality,side,price,amount,seen,city_source FROM '+tab+' WHERE server=? ORDER BY seen DESC LIMIT 300',(self.cfg['servidor'],)).fetchall()
-                text.configure(state='normal');text.delete('1.0','end');text.insert('end',('Últimas 300 observações arquivadas' if history.get() else 'Últimas 300 ofertas únicas')+' | preço em prata | horário local\n\n')
-                for u,c,q,side,p,a,t,cs in rows:text.insert('end',f'{u} | {c} | Q{q} | {side} | {p:,.2f} | qtd {a} | {datetime.fromtimestamp(t):%d/%m %H:%M:%S} | {cs}\n')
-                if not rows:text.insert('end','Nenhuma oferta válida capturada até agora. Confira a cidade, Npcap e o contador de pacotes.')
-                text.configure(state='disabled')
-            except Exception as ex:text.configure(state='normal');text.insert('end',str(ex));text.configure(state='disabled')
+                mode,server,rows,error=result.get_nowait();busy[0]=False
+                if mode==history.get() and server==self.cfg['servidor']:
+                    text.configure(state='normal');text.delete('1.0','end')
+                    if error:text.insert('end',error)
+                    else:
+                        lines=[('Últimas 300 observações arquivadas' if mode else 'Últimas 300 ofertas únicas')+' | preço em prata | horário local\n']
+                        lines.extend(f'{u} | {c} | Q{q} | {side} | {p:,.2f} | qtd {a} | {datetime.fromtimestamp(t):%d/%m %H:%M:%S} | {cs}' for u,c,q,side,p,a,t,cs in rows)
+                        if not rows:lines.append('Nenhuma oferta válida capturada até agora. Confira a cidade, Npcap e o contador de pacotes.')
+                        text.insert('end','\n'.join(lines))
+                    text.configure(state='disabled')
+            except queue.Empty:pass
+            if not busy[0]:
+                mode=history.get();server=self.cfg['servidor'];busy[0]=True
+                def work():
+                    try:
+                        tab='ama_capture_history' if mode else 'ama_capture_orders'
+                        with db_session() as db:
+                            rows=db.execute('SELECT uid,city,quality,side,price,amount,seen,city_source FROM '+tab+' WHERE server=? ORDER BY seen DESC LIMIT 300',(server,)).fetchall()
+                        result.put((mode,server,rows,None))
+                    except Exception as ex:result.put((mode,server,[],str(ex)))
+                threading.Thread(target=work,daemon=True).start()
             win.after(2000,update)
         update()
     def show_page(self,name):
@@ -3342,12 +3417,14 @@ class App(tk.Tk):
             except Exception:self.icon_messages.put((uid,None))
         self.icon_pool.submit(fetch)
     def poll_icons(self):
+        category_retry=False;deadline=time.perf_counter()+.012
         try:
-            for _ in range(40):
+            for _ in range(12):
+                if time.perf_counter()>deadline:break
                 uid,data=self.icon_messages.get_nowait();self.icon_pending.discard(uid)
                 if data is None:
                     self.icon_failed.add(uid);self.image_slots.pop(uid,None)
-                    if self.rows and uid in self.category_assets.values():self.update_category_icons()
+                    if self.rows and uid in self.category_assets.values():category_retry=True
                     continue
                 try:
                     if Image is not None:
@@ -3367,6 +3444,7 @@ class App(tk.Tk):
                             if old not in self.current_icons and old not in self.category_assets.values():self.images.pop(old);break
                 except Exception:self.icon_failed.add(uid)
         except queue.Empty:pass
+        if category_retry:self.update_category_icons()
         self.after(100,self.poll_icons)
     def city_cell(self,citylist,x,y,w):
         if not citylist:self.table.create_text(x+8,y,text='—',anchor='w',fill='#77624c');return
@@ -3427,14 +3505,41 @@ class App(tk.Tk):
         self.draw_header()
         self.refresh()
 
+    def schedule_viewport(self):
+        if getattr(self,'_viewport_job',None) is None:
+            self._viewport_job=self.after_idle(self.draw_viewport)
+
     def render_page(self):
         self.cancel_quantity()
-        self.table.delete('all');self.image_slots={};self.current_icons=set();self.selected_index=None;self.visible=self.filtered[self.page_index*PAGE_SIZE:(self.page_index+1)*PAGE_SIZE];self.table.yview_moveto(0)
-        for i,r in enumerate(self.visible):
+        self.selected_index=None;self.visible=self.filtered[self.page_index*PAGE_SIZE:(self.page_index+1)*PAGE_SIZE]
+        self._viewport_key=None
+        self.table.configure(scrollregion=(0,0,self.total_width,max(1,len(self.visible)*self.row_h)))
+        self.table.yview_moveto(0)
+        self.schedule_viewport()
+        count=self.page_count();a=self.page_index*PAGE_SIZE+1 if self.visible else 0;b=self.page_index*PAGE_SIZE+len(self.visible)
+        self.page_label.set(f'Página {self.page_index+1} / {count}   |   {a}–{b} de {len(self.filtered):,}'.replace(',','.'));self.page_input.set(str(self.page_index+1))
+        for btn in (self.first_btn,self.prev_btn):btn.configure(state='normal' if self.page_index>0 else 'disabled')
+        for btn in (self.next_btn,self.last_btn):btn.configure(state='normal' if self.page_index+1<count else 'disabled')
+
+    def draw_viewport(self):
+        self._viewport_job=None
+        if not self.table.winfo_ismapped():return
+        from viewport import row_range,columns_in_view
+        first,last=row_range(len(self.visible),self.row_h,self.table.canvasy(0),self.table.winfo_height())
+        columns=columns_in_view(self.cols,self.table.canvasx(0),self.table.winfo_width())
+        key=(first,last,tuple(c[0] for c in columns))
+        if self._viewport_key==key:return
+        self._viewport_key=key
+        editor=getattr(self,'quantity_window',None)
+        old=[i for i in self.table.find_all() if i!=editor]
+        if old:self.table.delete(*old)
+        self.image_slots={};self.current_icons=set()
+        for i in range(first,last):
+            r=self.visible[i]
             y=i*self.row_h;mid=y+self.row_h/2;status=result_label(r);bg='#ecd0a9' if i%2==0 else '#e1c39e'
             if status in ('Só cotação','Sem dados','Inviável'):bg='#e8c69a' if i%2==0 else '#dfbd91'
-            self.table.create_rectangle(0,y,self.total_width,y+self.row_h,fill=bg,outline='#c2a17c');x=0
-            for k,_,w in self.cols:
+            self.table.create_rectangle(0,y,self.total_width,y+self.row_h,fill=bg,outline='#c2a17c')
+            for k,_,w,x in columns:
                 self.table.create_line(x+w,y,x+w,y+self.row_h,fill='#c2a17c')
                 if k=='uid':
                     uid=r['uid'];self.current_icons.add(uid);self.request_icon(uid,x+5,mid);name=display_name(uid,self.names);self.table.create_text(x+46,mid,text=name,width=w-50,anchor='w',fill='#382719',font=(UI_FONT,9,'bold'))
@@ -3455,13 +3560,11 @@ class App(tk.Tk):
                     if k=='safe' and number:color='#16563c' if v>0 else '#933526'
                     if k in ('raw_quote','raw_age','raw_source') and str(obs.get('source','')).startswith(LOCAL_SOURCE) and recent(obs.get('stamp'),5/60):color='#3d6428'
                     self.table.create_text(x+w-8 if number else x+8,mid,text=txt,anchor='e' if number else 'w',fill=color,font=(UI_FONT,10,'bold' if k in ('profit','total','rating','demand','safe') else 'normal'))
-                x+=w
-        self.table.configure(scrollregion=(0,0,self.total_width,max(1,len(self.visible)*self.row_h)))
+
         if not self.visible:self.table.create_text(18,30,text='Nenhum resultado nesta seleção. Atualize o mercado ou mude os filtros.',anchor='w',fill='#77624c')
-        count=self.page_count();a=self.page_index*PAGE_SIZE+1 if self.visible else 0;b=self.page_index*PAGE_SIZE+len(self.visible)
-        self.page_label.set(f'Página {self.page_index+1} / {count}   |   {a}–{b} de {len(self.filtered):,}'.replace(',','.'));self.page_input.set(str(self.page_index+1))
-        for btn in (self.first_btn,self.prev_btn):btn.configure(state='normal' if self.page_index>0 else 'disabled')
-        for btn in (self.next_btn,self.last_btn):btn.configure(state='normal' if self.page_index+1<count else 'disabled')
+        if self.selected_index is not None:
+            i=self.selected_index;self.table.create_rectangle(1,i*self.row_h+1,self.total_width-1,(i+1)*self.row_h-1,outline='#b68b48',width=2,tags='selection')
+        if editor is not None:self.table.tag_raise(editor)
     def config_tip(self,widget,key):
         def enter(event):
             self.hide_tip();self.tip_key='setting:'+key
@@ -3609,6 +3712,8 @@ class App(tk.Tk):
                         if row.get('plan'):
                             row['price_time']=quote_timestamp(row.get('stamp'))
                             dm.assess(row,data['cfg'],now)
+                    data['price_map']={(u,c):v for u,c,v in data.pop('prices')}
+                    volumes=data.pop('volumes',None);data['volume_map']={(u,c):v for u,c,v in volumes} if volumes is not None else None
                     self.messages.put(('snapshot',data))
             except Exception:pass  # cache opcional; não impede abrir o programa
         threading.Thread(target=work,daemon=True).start()
@@ -3670,12 +3775,14 @@ class App(tk.Tk):
         self.running=False;self.btn.configure(state='normal');self.cancel_btn.configure(state='disabled');self.progressbar.stop();_CANCEL.clear()
         elapsed=int(time.monotonic()-self.started_at);self.elapsed.set(f'{elapsed//60:02d}:{elapsed%60:02d} decorridos')
     def poll(self):
+        deadline=time.perf_counter()+.018
         try:
-            while True:
+            for _ in range(80):
+                if time.perf_counter()>=deadline:break
                 kind,data=self.messages.get_nowait()
                 if kind=='snapshot':
                     if self.running or self.rows:continue
-                    self.rows=data['rows'];self.previous=data['previous'];self.names=data['names'];self.last_prices={(u,c):v for u,c,v in data['prices']};self.last_cfg=data['cfg'];self.last_volumes={(u,c):v for u,c,v in data['volumes']} if data.get('volumes') is not None else None;self.cached_view=True
+                    self.rows=data['rows'];self.previous=data['previous'];self.names=data['names'];self.last_prices=data['price_map'];self.last_cfg=data['cfg'];self.last_volumes=data['volume_map'];self.cached_view=True
                     self.update_category_icons();self.refresh();self.freshness.set('Lista salva (não atual): '+data['stamp'][:16].replace('T',' ')+' UTC')
                 elif kind=='live_error':
                     self.local_running=False;self.local_pending.update(data[0]);self.live_last=time.monotonic()+15;self.status.set('Captura preservada; recálculo local indisponível: '+data[1][:100])
@@ -3736,7 +3843,8 @@ class App(tk.Tk):
         if getattr(self,"refresh_job",None):self.after_cancel(self.refresh_job)
         self.refresh_job=self.after(180,self.refresh)
     def refresh(self,keep_page=False):
-        self.refresh_job=None
+        if self.__dict__.get('refresh_job') is not None:
+            self.after_cancel(self.refresh_job);self.refresh_job=None
         if not hasattr(self,'table'):return
         q=norm_text(self.search.get());kind=self.kind.get();cat=self.cat.get();status=self.result_filter.get();sort=self.sort.get() if self.sheet.order or self.sort.get()!='Cabeçalho' else 'Lucro lote';enc=self.enchant_filter.get();base=self.depth_filter.get();group=self.group_filter;quality_filter=self.quality_filter.get()
         if self._name_cache_owner is not self.names:self._name_cache.clear();self._name_cache_owner=self.names

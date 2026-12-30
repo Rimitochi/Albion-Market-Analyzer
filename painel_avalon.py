@@ -30,6 +30,7 @@ class AvalonPanel:
         self.tick_id=None
         self.preview_job=None
         self.resize_job=None
+        self.filter_job=None
         self.hover_gate=HoverGate()
         self.ocr_session=win.OCRSession()
         self.ocr_generation=0
@@ -44,7 +45,7 @@ class AvalonPanel:
         self.last_hover_digest=None
         self.monitor_checked=False
         self.button=ttk.Button(side,text='Mapas • Avalon',style='Nav.TButton',command=self.open)
-        self.button.pack(fill='x',pady=2)
+        self.button.pack(fill='x',pady=2,before=app.catnav)
 
     def open(self):
         if self.window is not None:
@@ -77,7 +78,7 @@ class AvalonPanel:
             f=ttk.Frame(line);f.pack(side='left',fill='x',padx=(0,8))
             ttk.Label(f,text=label).pack(anchor='w')
             box=ttk.Entry(f,textvariable=var,width=width) if values is None else ttk.Combobox(f,textvariable=var,values=values,width=width,state='readonly')
-            box.pack(fill='x');var.trace_add('write',lambda *_:self.refresh())
+            box.pack(fill='x');var.trace_add('write',lambda *_:self.schedule_filter())
         self.resource_options={'Todos':'Todos',**{v:k for k,v in av.RESOURCES.items()}}
         self.content_options={'Todos':'Todos','Com imagem local':'Com imagem local','Sem imagem local':'Sem imagem local',
                               **{'Baú '+v:k for k,v in av.CHESTS.items()},**{'DG '+v:k for k,v in av.DUNGEONS.items()},
@@ -147,6 +148,7 @@ class AvalonPanel:
         self.refresh();self.start_tick()
 
     def hide(self):
+        if self.filter_job is not None:self.window.after_cancel(self.filter_job);self.filter_job=None
         self.capture_enabled.set(False);self.hover_enabled.set(False);self.auto_save.set(False)
         self.capture_due=None;self.queued_capture=None;self.hover_gate.reset()
         self.ocr_generation+=1;self.busy=False;self.auto_pending=None
@@ -193,7 +195,13 @@ class AvalonPanel:
         finally:self._suspend_refresh=False
         if refresh:self.refresh()
 
+    def schedule_filter(self):
+        if self._suspend_refresh:return
+        if self.filter_job is not None:self.window.after_cancel(self.filter_job)
+        self.filter_job=self.window.after(180,self.refresh)
+
     def refresh(self):
+        if self.filter_job is not None:self.window.after_cancel(self.filter_job);self.filter_job=None
         if self._suspend_refresh or not hasattr(self,'tree'):
             return
         records=self.archive.records(self.base)
@@ -205,9 +213,11 @@ class AvalonPanel:
         def ordering(item):
             row=item[1]
             return (-row.get('chests',{}).get('blue',0) if self.blue_sort else 0,row['name'].casefold())
+        try:local_files={p.name for p in self.archive.root.iterdir() if p.suffix=='.png' and p.is_file()}
+        except OSError:local_files=set()
         local_count=0
         for k,row in sorted(records.items(),key=ordering):
-            local=self.archive.has(k);local_count+=int(local)
+            local=self.archive.path(k).name in local_files;local_count+=int(local)
             if not av.matches(row,self.search.get(),self.tier.get(),self.resource_options[self.resource.get()],
                               self.size.get(),self.content_options[self.content.get()],local):
                 continue
@@ -219,7 +229,9 @@ class AvalonPanel:
             self.tree.selection_set(target)
         self.count.set(f'{total} / {len(records)} mapas   •   {local_count} prints locais   •   {len(self.drafts.keys())+int(self.pending is not None and self.draft_key is None)} em revisão')
         if not self.library_running:
-            downloaded=sum(av.reference_path(r,self.root).is_file() for r in self.base.values())
+            try:cached={p.name for p in (self.archive.root/'referencias').iterdir() if p.suffix=='.webp' and p.is_file()}
+            except OSError:cached=set()
+            downloaded=sum(av.reference_path(r,self.root).name in cached for r in self.base.values())
             self.library_status.set(f'Biblioteca offline: {downloaded}/{len(self.base)} imagens de referência.')
 
     def choose(self,_event=None):
@@ -283,9 +295,9 @@ class AvalonPanel:
             self.canvas.create_text(12,15,text='Imagem do mapa',anchor='nw',fill='#cbd5d1')
             self.canvas.config(scrollregion=(0,0,1,1));self.photo=None
             return
-        img=self.image.copy()
+        img=self.image
         if not self.actual.get():
-            img.thumbnail((max(1,self.canvas.winfo_width()-4),max(1,self.canvas.winfo_height()-4)),Image.Resampling.LANCZOS)
+            img=img.copy();img.thumbnail((max(1,self.canvas.winfo_width()-4),max(1,self.canvas.winfo_height()-4)),Image.Resampling.LANCZOS)
         self.photo=ImageTk.PhotoImage(img,master=self.window)
         self.canvas.create_image(0,0,anchor='nw',image=self.photo)
         self.canvas.config(scrollregion=(0,0,img.width,img.height));self.canvas.xview_moveto(0);self.canvas.yview_moveto(0)
@@ -363,7 +375,7 @@ class AvalonPanel:
                 if self.hover_gate.feed(hwnd,cursor,time.monotonic(),not self.busy and self.capture_due is None and self.queued_capture is None):
                     self.on_capture(hwnd,True,automatic=True)
             self.last_keys=keys
-        self.tick_id=self.window.after(65 if enabled else 200,self.tick)
+        self.tick_id=self.window.after(100 if enabled else 350,self.tick)
 
     def show_portal(self,key):
         if self.selected==key and not self.reviewing:return

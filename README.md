@@ -130,3 +130,24 @@ para a atividade (Avalon, masmorra, mundo aberto, etc.).
   leitura salva. Em encerramento inesperado, a linha fica como "Não encerrada",
   com a duração até a última leitura. Não há leitura de memória, captura
   adicional de pacotes, nem comandos enviados ao jogo para este módulo.
+
+## Navegação e desempenho (Auto 24)
+
+**Mapas • Avalon** e **Fama • sessões** ficam antes da árvore de categorias;
+também podem ser abertos no menu **Ferramentas**. Os botões laterais são mais
+compactos para caber em janelas menores. Nenhum mapa ou histórico foi removido.
+
+O mercado continua com 100 resultados por página, filtros e edição de
+quantidade, mas só desenha as linhas e colunas visíveis (com pequena margem).
+O recálculo local agrupa mudanças em intervalos mínimos de 12 segundos; a
+captura e o armazenamento das ofertas continuam ativos. Desmarque **Recalcular
+ao vivo** junto aos controles de captura se preferir reduzir o uso de CPU
+durante o jogo. O mercado poderá ser atualizado manualmente e, ao remarcar,
+os dados capturados ainda pendentes serão considerados.
+
+Consultas periódicas do último baú e dos registros locais são realizadas em
+segundo plano; quando a captura está ocupada, o painel adia a leitura de
+estado em vez de travar a interface esperando um bloqueio. A inicialização
+do esquema SQLite é reutilizada por arquivo, sem apagar ou migrar dados
+desnecessariamente. A pesquisa Avalon também agrupa digitações e usa a lista
+de arquivos da biblioteca local.
