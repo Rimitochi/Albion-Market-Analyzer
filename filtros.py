@@ -12,8 +12,9 @@ AGES = {"age", "raw_age", "Idade anúncio", "Idade compra"}
 
 
 def fold(value):
-    return "".join(c for c in unicodedata.normalize("NFKD", str(value).casefold())
-                   if not unicodedata.combining(c))
+    normalized=str(value).casefold()
+    if normalized.isascii():return normalized
+    return "".join(c for c in unicodedata.normalize("NFKD",normalized) if not unicodedata.combining(c))
 
 
 def number(text):
@@ -105,8 +106,8 @@ class Filters:
         self.rules.clear()
         self.order = None
 
-    def popup(self, parent, key, title, rows, x, y, update):
-        options = self.choices(rows, key)
+    def popup(self, parent, key, title, rows, x, y, update, options=None):
+        if options is None:options = self.choices(rows, key)
         old = self.rules.get(key, Rule())
         numeric = key in self.numeric or key in AGES
         win = tk.Toplevel(parent)
@@ -171,6 +172,7 @@ class Filters:
         items.pack(fill="both", expand=True)
         lookup = [(v, fold(v)) for v in options]
         shown = []
+        page_size=500;offset=0
         picked = set(options if old.chosen is None else old.chosen)
         dirty = False
         single = False
@@ -180,13 +182,17 @@ class Filters:
 
         def summary():
             msg.set(f"{len(picked)} de {len(options)} marcados • {len(shown)} na busca" if shown else "Nenhum valor encontrado")
+            prev.configure(state="normal" if offset else "disabled")
+            nxt.configure(state="normal" if offset+page_size<len(shown) else "disabled")
+            page_text.set(f"{offset+1}–{min(offset+page_size,len(shown))} / {len(shown)}" if shown else "0 resultados")
 
         def render():
-            values.set(tuple(label(v) for v in shown))
+            values.set(tuple(label(v) for v in shown[offset:offset+page_size]))
             summary()
 
         def find(*_):
-            nonlocal picked
+            nonlocal picked,offset
+            offset=0
             q = fold(search.get().strip())
             shown[:] = [v for v, text in lookup if q in text]
             if not dirty:
@@ -202,9 +208,9 @@ class Filters:
 
         def toggle(index):
             nonlocal dirty
-            if 0 <= index < len(shown):
+            if 0 <= index < min(page_size,len(shown)-offset):
                 dirty = True
-                v = shown[index]
+                v = shown[offset+index]
                 picked.symmetric_difference_update([v])
                 items.delete(index)
                 items.insert(index, label(v))
@@ -223,7 +229,7 @@ class Filters:
                 if area and area[1] <= e.y < area[1]+area[3]:
                     single = True
                     picked.clear()
-                    picked.add(shown[i])
+                    picked.add(shown[offset+i])
                     apply()
             return "break"
 
@@ -257,12 +263,22 @@ class Filters:
 
         for text, yes in (("Marcar visíveis", True), ("Desmarcar visíveis", False)):
             ttk.Button(actions, text=text, command=lambda flag=yes: select(flag)).pack(side="left", expand=True, fill="x")
-        bottom = line(6)
+        footer = line(6)
+        page_text=tk.StringVar(win)
+        def move(step):
+            nonlocal offset
+            offset=max(0,min(offset+step*page_size,max(0,(len(shown)-1)//page_size)*page_size))
+            render();items.yview_moveto(0)
+        prev=ttk.Button(footer,text="Anterior",command=lambda:move(-1));prev.pack(side="left")
+        ttk.Label(footer,textvariable=page_text).pack(side="left",expand=True)
+        nxt=ttk.Button(footer,text="Próximo",command=lambda:move(1));nxt.pack(side="right")
+        if len(options)<=page_size:footer.grid_remove()
+        bottom = line(7)
         ttk.Button(bottom, text="Limpar filtro", command=clear).pack(side="left")
         ttk.Button(bottom, text="Aplicar", command=apply).pack(side="right")
         ttk.Button(bottom, text="Cancelar", command=win.destroy).pack(side="right", padx=4)
-        ttk.Label(line(7),text="Duplo clique filtra somente o valor escolhido.").pack(anchor="w")
-        extra = line(8)
+        ttk.Label(line(8),text="Duplo clique filtra somente o valor escolhido.").pack(anchor="w")
+        extra = line(9)
         ttk.Button(extra, text="Limpar filtros e ordenação desta tabela", command=reset_all).pack(fill="x")
         search.trace_add("write", find)
         items.bind("<Button-1>", click)
@@ -294,6 +310,7 @@ class FilterTable(ttk.Treeview):
         self.titles = {}
         self.filters = Filters(self.labels, set())
         self.pending = None
+        self.batch=False
         self.bind("<Button-3>", self.reset_menu)
 
     def labels(self, iid, key):
@@ -319,9 +336,16 @@ class FilterTable(ttk.Treeview):
     def insert(self, parent, index, iid=None, **kw):
         ident = super().insert(parent, index, iid, **kw)
         self.data[ident] = dict(zip(self["columns"], map(str, kw["values"])))
-        if (self.filters.rules or self.filters.order) and self.pending is None:
+        if not self.batch and (self.filters.rules or self.filters.order) and self.pending is None:
             self.pending = self.after_idle(self.refilter)
         return ident
+
+    def begin_batch(self):
+        self.batch=True
+        if self.pending is not None:self.after_cancel(self.pending);self.pending=None
+
+    def end_batch(self):
+        self.batch=False;self.refilter()
 
     def clear_rows(self):
         if self.data:
@@ -333,7 +357,8 @@ class FilterTable(ttk.Treeview):
             self.after_cancel(self.pending)
             self.pending = None
         rows = self.filters.sort(self.filters.apply(list(self.data)))
-        lost = [i for i in self.selection() if i not in rows]
+        visible=set(rows)
+        lost = [i for i in self.selection() if i not in visible]
         if lost:
             self.selection_remove(*lost)
         self.set_children("", *rows)
@@ -341,6 +366,7 @@ class FilterTable(ttk.Treeview):
         self.yview_moveto(0)
 
     def open_filter(self, key):
+        if self.batch:return
         self.filters.popup(self, key, self.titles[key], list(self.data),
                            self.winfo_pointerx(), self.winfo_pointery()+12, self.refilter)
 

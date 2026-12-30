@@ -105,7 +105,9 @@ def display_name(uid,names):
     return (name or ('Item sem tradução: '+uid))+suffix
 
 def norm_text(s):
-    return ''.join(c for c in unicodedata.normalize('NFKD',str(s).lower()) if not unicodedata.combining(c))
+    lowered=str(s).lower()
+    if lowered.isascii():return lowered
+    return ''.join(c for c in unicodedata.normalize('NFKD',lowered) if not unicodedata.combining(c))
 
 
 def load(path, default):
@@ -308,6 +310,7 @@ def normalize_bonus_map(old):
         new[f]=v
     return new,unknown
 
+@lru_cache(maxsize=20000)
 def enchant_level(uid):
     m=re.search(r'@([1-4])$|_LEVEL([1-4])(?:@|$)',uid)
     return int(next(x for x in m.groups() if x)) if m else 0
@@ -558,7 +561,7 @@ def cache_usable(rows,endpoint,fetched,cfg,now):
 
 def cache_read(scope,ids,ttl,endpoint='history',cfg=None):
     found={}; now=time.time(); records=[]
-    with _CACHE_LOCK,db_session() as db:
+    with db_session() as db:
         for i in range(0,len(ids),500):
             chunk=ids[i:i+500]
             if not chunk:continue
@@ -710,12 +713,17 @@ def archive_quotes(cfg,ids,quotes,sources=None,found_sources=None):
         if ts is not None:saved.append((server,uid,city,field,stamp,ts,value,source))
         elif stamp is None and field!='history':undated.append((server,uid,city,field,value,source))
     found={}
-    with _CACHE_LOCK,db_session() as db:
-        hist.prices(db,((a,b,c,1,d,g,f,h) for a,b,c,d,e,f,g,h in saved))
-        db.executemany("INSERT INTO last_quotes(server,uid,city,field,stamp,ts,price) VALUES (?,?,?,?,?,?,?) ON CONFLICT(server,uid,city,field) DO UPDATE SET stamp=excluded.stamp,ts=excluded.ts,price=excluded.price WHERE excluded.ts>last_quotes.ts OR (excluded.ts=last_quotes.ts AND ((excluded.field='sell_price_min' AND excluded.price>last_quotes.price) OR (excluded.field<>'sell_price_min' AND excluded.price<last_quotes.price)))",[r[:7] for r in saved])
-        # Source is tied to the exact selected observation, not the last HTTP request.
-        db.executemany("INSERT INTO quote_origins SELECT ?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM last_quotes WHERE server=? AND uid=? AND city=? AND field=? AND stamp=? AND price=?) ON CONFLICT(server,uid,city,field) DO UPDATE SET stamp=excluded.stamp,price=excluded.price,source=excluded.source WHERE quote_origins.stamp<>excluded.stamp OR quote_origins.price<>excluded.price",[(a,b,c,d,e,g,h,a,b,c,d,e,g) for a,b,c,d,e,f,g,h in saved])
-        db.executemany('INSERT OR IGNORE INTO undated_quotes VALUES (?,?,?,?,?,?)',undated)
+    for offset in range(0,len(saved),3000):
+        chunk=saved[offset:offset+3000]
+        with _CACHE_LOCK,db_session() as db:
+            hist.prices(db,((a,b,c,1,d,g,f,h) for a,b,c,d,e,f,g,h in chunk))
+            db.executemany("INSERT INTO last_quotes(server,uid,city,field,stamp,ts,price) VALUES (?,?,?,?,?,?,?) ON CONFLICT(server,uid,city,field) DO UPDATE SET stamp=excluded.stamp,ts=excluded.ts,price=excluded.price WHERE excluded.ts>last_quotes.ts OR (excluded.ts=last_quotes.ts AND ((excluded.field='sell_price_min' AND excluded.price>last_quotes.price) OR (excluded.field<>'sell_price_min' AND excluded.price<last_quotes.price)))",[r[:7] for r in chunk])
+            # Source is tied to the exact selected observation, not the last HTTP request.
+            db.executemany("INSERT INTO quote_origins SELECT ?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM last_quotes WHERE server=? AND uid=? AND city=? AND field=? AND stamp=? AND price=?) ON CONFLICT(server,uid,city,field) DO UPDATE SET stamp=excluded.stamp,price=excluded.price,source=excluded.source WHERE quote_origins.stamp<>excluded.stamp OR quote_origins.price<>excluded.price",[(a,b,c,d,e,g,h,a,b,c,d,e,g) for a,b,c,d,e,f,g,h in chunk])
+    for offset in range(0,len(undated),3000):
+        with _CACHE_LOCK,db_session() as db:
+            db.executemany('INSERT OR IGNORE INTO undated_quotes VALUES (?,?,?,?,?,?)',undated[offset:offset+3000])
+    with db_session() as db:
         ids=list(ids)
         for i in range(0,len(ids),500):
             chunk=ids[i:i+500];ph=','.join('?' for _ in chunk)
@@ -748,7 +756,7 @@ class MarketPacketReader:
     """Extrai apenas objetos JSON de respostas Photon claras e recompõe fragmentos.
     Não interpreta outros eventos do jogo. Limites de memória e tempo são deliberados.
     """
-    def __init__(self, observer=None):self.fragments={};self.encrypted=0;self.observer=observer;self.message_key=None
+    def __init__(self, observer=None):self.fragments={};self.encrypted=0;self.observer=observer;self.message_key=None;self.fragment_cleanup=0.
     def message(self,b):
         if len(b)<3 or b[0]!=0xf3:return []
         if b[1]&0x80:self.encrypted+=1;return []
@@ -769,8 +777,10 @@ class MarketPacketReader:
         import struct
         now=time.monotonic() if now is None else now
         if len(b)<12 or len(b)>65535:return []
-        for k,v in list(self.fragments.items()):
-            if now-v[0]>20:self.fragments.pop(k,None)
+        if self.fragments and now>=self.fragment_cleanup:
+            self.fragment_cleanup=now+1
+            for k,v in list(self.fragments.items()):
+                if now-v[0]>20:self.fragments.pop(k,None)
         flags=b[2];count=b[3];pos=12
         if flags==1:self.encrypted+=1;return []
         if flags==0xcc:
@@ -796,6 +806,7 @@ class MarketPacketReader:
                 start,count,num,total,offset=struct.unpack_from('>IIIII',body);part=body[20:]
                 if not 0<count<=2048 or num>=count or not 0<total<=2_000_000 or not part or offset+len(part)>total:continue
                 key=(flow,b[:2],b[8:12],channel,start)
+                if key in self.fragments and now-self.fragments[key][0]>20:self.fragments.pop(key,None)
                 if key not in self.fragments:
                     if len(self.fragments)>=32:self.fragments.pop(next(iter(self.fragments)))
                     self.fragments[key]=(now,total,count,{})
@@ -902,7 +913,7 @@ def local_price_records(cfg,ids=None):
     # Usa a melhor oferta da observação mais recente de cada lado (não uma
     # reconstrução de estoque de todas as páginas). Preserva observações vencidas.
     allowed=set(cfg['cidades_compra']+cfg['cidades_venda']);out={};now=time.time()
-    with _CACHE_LOCK,db_session() as db:
+    with db_session() as db:
         ordered=None if ids is None else sorted(ids)
         chunks=[None] if ordered is None else [ordered[i:i+400] for i in range(0,len(ordered),400)]
         for chunk in chunks:
@@ -925,10 +936,11 @@ def save_quality_prices(cfg,ids,rows):
         for f in LOCAL_FIELDS:
             p=positive_number(e.get(f));stamp=e.get(f+'_date');ts=quote_timestamp(stamp)
             if p and ts is not None:records.append((cfg['servidor'],uid,city,q,f,p,stamp,ts,e.get('_source','AODP')))
-    if records:
+    for offset in range(0,len(records),3000):
+        chunk=records[offset:offset+3000]
         with _CACHE_LOCK,db_session() as db:
-            hist.prices(db,((a,b,c,q,k,p,t,z) for a,b,c,q,k,p,stamp,t,z in records))
-            db.executemany("INSERT INTO ama_quality_quotes VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(server,uid,city,quality,field) DO UPDATE SET price=excluded.price,stamp=excluded.stamp,ts=excluded.ts,source=excluded.source WHERE excluded.ts>ama_quality_quotes.ts OR (excluded.ts=ama_quality_quotes.ts AND ((excluded.field='sell_price_min' AND excluded.price>ama_quality_quotes.price) OR (excluded.field='buy_price_max' AND excluded.price<ama_quality_quotes.price)))",records)
+            hist.prices(db,((a,b,c,q,k,p,t,z) for a,b,c,q,k,p,stamp,t,z in chunk))
+            db.executemany("INSERT INTO ama_quality_quotes VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(server,uid,city,quality,field) DO UPDATE SET price=excluded.price,stamp=excluded.stamp,ts=excluded.ts,source=excluded.source WHERE excluded.ts>ama_quality_quotes.ts OR (excluded.ts=ama_quality_quotes.ts AND ((excluded.field='sell_price_min' AND excluded.price>ama_quality_quotes.price) OR (excluded.field='buy_price_max' AND excluded.price<ama_quality_quotes.price)))",chunk)
 
 
 def quality_records(cfg,uid=None,ids=None):
@@ -937,7 +949,7 @@ def quality_records(cfg,uid=None,ids=None):
     ordered=sorted(ids) if ids is not None else None
     chunks=[None] if ordered is None else [ordered[i:i+400] for i in range(0,len(ordered),400)]
     rows=[]
-    with _CACHE_LOCK,db_session() as db:
+    with db_session() as db:
         for chunk in chunks:
             query=sql if chunk is None else sql+' AND uid IN ('+','.join('?' for _ in chunk)+')'
             rows.extend(db.execute(query,args+(chunk or [])))
@@ -1063,12 +1075,15 @@ def ama_index():
     try:return ama_index_cache((NAMES.stat().st_mtime_ns,NAMES.stat().st_size))
     except (OSError,ValueError):return {}
 
-def ama_store_purchase(session,token,context,uid,quality,qty,raw,oid,seen,source='ordem local correlacionada; débito não observado'):
+def ama_store_purchase(session,token,context,uid,quality,qty,raw,oid,seen,source='ordem local correlacionada; débito não observado',session_meta=None):
     with _CACHE_LOCK,db_session() as db:
+        if session_meta is not None:
+            started,operation=session_meta
+            db.execute('INSERT OR IGNORE INTO ama_auto_sessions VALUES (?,?,?,?)',(session,context[0],started,operation))
         db.execute('INSERT OR IGNORE INTO ama_auto_purchases VALUES (?,?,?,?,?,?,?,?,?,?,?)',(session,token,context[0],context[1],uid,quality,qty,raw,str(oid),seen,source))
 
 def ama_purchases(session):
-    with _CACHE_LOCK,db_session() as db:
+    with db_session() as db:
         return list(db.execute('SELECT uid,quality,qty,raw,city,seen,oid,source FROM ama_auto_purchases WHERE session=? ORDER BY seen,token',(session,)))
 
 def ama_chest_save(context,guid,slots,seen):
@@ -1077,7 +1092,7 @@ def ama_chest_save(context,guid,slots,seen):
         db.execute('INSERT INTO ama_auto_chests VALUES (?,?,?,?,?) ON CONFLICT(server,city,guid) DO UPDATE SET seen=excluded.seen,slots=excluded.slots WHERE excluded.seen>=ama_auto_chests.seen',(*context,guid,seen,json.dumps(slots)))
 
 def ama_last_chest(server):
-    with _CACHE_LOCK,db_session() as db:
+    with db_session() as db:
         r=db.execute('SELECT city,guid,seen,slots FROM ama_auto_chests WHERE server=? ORDER BY seen DESC LIMIT 1',(server,)).fetchone()
     return (r[0],r[1],r[2],json.loads(r[3])) if r else None
 
@@ -1092,8 +1107,9 @@ class AMAActionTracker:
         self.context=context;self.orders={};self.pending={};self.uncertain_flows=set();self.opened={};self.seen={};self.item_buffer={};self.attach_buffer={};self.candidate_chest=None;self.rev+=1
         self.last_purchase=getattr(self,'last_purchase','Nenhuma compra observada.');self.last_attach='Nenhum contêiner observado.';self.last_items='Nenhum item identificado.';self.offer_seen=0;self.offer_reject=0
         self.chest_state='Aguardando abertura de baú; registros antigos são apenas consultas.'
-    def track(self,session,targets,server=None):
+    def track(self,session,targets,server=None,session_meta=None):
         if not session and self.session:self.last_purchase=self.purchase_state
+        self.session_meta=session_meta
         self.session=session;self.session_server=server or (self.context[0] if self.context else None);self.targets=dict(targets);self.uncertain_flows.update(self.pending);self.pending.clear();self.purchase_state='Aguardando compra própria confirmada.' if session else 'Acompanhamento encerrado.';self.rev+=1
     def offer(self,flow,e,now):
         if not self.context:return
@@ -1192,7 +1208,7 @@ class AMAActionTracker:
             row,raw=e['offer'];oid=row[0];source='ID exato da oferta; preço observado; débito não observado'
         else:
             raw=None;oid=e['oid'] or '';source='item/qualidade pela aba aberta; preço não identificado'
-        ama_store_purchase(e['session'],e['token'],e['context'],uid,q,qty,raw,oid,now,source)
+        ama_store_purchase(e['session'],e['token'],e['context'],uid,q,qty,raw,oid,now,source,getattr(self,'session_meta',None))
         self.trade_revision=getattr(self,'trade_revision',0)+1
         self.purchase_status('Compra registrada automaticamente: '+('oferta local identificada.' if raw is not None else 'item vinculado à aba aberta; preço não identificado.'))
     def observe(self,flow,key,msg,now=None):
@@ -1210,12 +1226,12 @@ class AMAActionTracker:
         if kind=='event' and code in (30,32,33,35):
             obj,index,qty=p.get(0),p.get(1),p.get(2)
             if all(ama_int(v) for v in (obj,index,qty)) and qty<2**31:
-                uid=ama_index().get(index)
+                index_map=ama_index();uid=index_map.get(index)
                 q=p.get(6) if code==30 else 1 if uid and (raw_resource_type(uid) or refine_type(uid) or re.match(r'^T\d+_(?:POTION|MEAL|FOOD|FISH|JOURNAL)',uid)) else None
                 if not ama_int(q,1,5):q=None
                 self.item_buffer[(flow,obj)]=(now,(uid,index,q,qty))
                 if len(self.item_buffer)>12000:self.item_buffer.pop(next(iter(self.item_buffer)))
-                self.last_items=f'Itens em memória: {len(self.item_buffer)}; catálogo: {len(ama_index())} índices.'
+                self.last_items=f'Itens em memória: {len(self.item_buffer)}; catálogo: {len(index_map)} índices.'
         if kind=='event' and code==99:
             # The live log contains an Int array in field 3. Treat it as a candidate
             # only until IDs match; without an opening request it is not a confirmed chest.
@@ -1376,7 +1392,18 @@ def chest_destinations(cfg,uid,quality,qty,prices,method,books=None,limit=3,quot
 
 class IntegratedCapture:
     def __init__(self):
-        self.actions=AMAActionTracker();self.action_diagnostics={};self.action_shapes=deque(maxlen=80);self.action_important=deque(maxlen=40);self.action_flow=None;self.direction='server';self.reader=MarketPacketReader(self.observe_action);self.out_reader=MarketPacketReader(self.observe_action);self.stop_event=threading.Event();self.lock=threading.Lock();self.context=None;self.status='Iniciando captura experimental';self.packets=0;self.count=0;self.last=0;self.rejected=0;self.thread=None;self.changed=set();self.unique=set();self.server='west';self.enabled=True;self.zone_city=None;self.location_source='Aguardando mudança de região';self.location_flow=None;self.location_seen=deque(maxlen=128);self.market_override=False
+        self.actions=AMAActionTracker();self.action_diagnostics={};self.action_shapes=deque(maxlen=80);self.action_important=deque(maxlen=40);self.action_flow=None;self.direction='server';self.reader=MarketPacketReader(self.observe_action);self.out_reader=MarketPacketReader(self.observe_action);self.stop_event=threading.Event();self.lock=threading.Lock();self.context=None;self.status='Iniciando captura experimental';self.packets=0;self.count=0;self.last=0;self.rejected=0;self.thread=None;self.changed=set();self.unique=set();self.server='west';self.enabled=True;self.zone_city=None;self.location_source='Aguardando mudança de região';self.location_flow=None;self.location_seen=deque(maxlen=128);self.market_override=False;self.track_requests=queue.SimpleQueue()
+    def request_tracking(self,session,targets,server=None,session_meta=None):
+        self.track_requests.put((session,dict(targets),server,session_meta))
+        if self.lock.acquire(blocking=False):
+            try:self.apply_tracking_requests()
+            finally:self.lock.release()
+    def apply_tracking_requests(self):
+        # Called under capture.lock, before decoding any later packet.
+        while True:
+            try:request=self.track_requests.get_nowait()
+            except queue.Empty:break
+            self.actions.track(*request)
     def _set_city(self,city,source,flow=None):
         # Caller holds lock; keep packet readers intact during their callbacks.
         new_context=(self.server,city) if city in CITIES else None
@@ -1486,6 +1513,7 @@ class IntegratedCapture:
         if not self.lock.acquire(blocking=False):return None
         try:
             if server!=self.server:return None
+            self.apply_tracking_requests()
             a=self.actions;a.expire_purchases(time.time())
             changed={u for srv,u,q in self.changed if srv==server}
             self.changed={k for k in self.changed if k[0]!=server}
@@ -1502,7 +1530,7 @@ class IntegratedCapture:
     def stop(self):self.stop_event.set()
     def run(self):
         try:
-            from scapy.all import sniff, UDP, IP, IPv6, conf, get_working_ifaces
+            from scapy.all import AsyncSniffer, UDP, IP, IPv6, conf, get_working_ifaces
             if sys.platform=='win32':conf.use_pcap=True
             if sys.platform=='win32' and not conf.use_pcap:raise RuntimeError('Npcap não encontrado')
             ifaces=[i for i in get_working_ifaces() if 'loopback' not in str(i).lower()]
@@ -1515,6 +1543,7 @@ class IntegratedCapture:
                 if ip is None:return
                 flow=(ip.src,ip.dst,int(pkt[UDP].sport),int(pkt[UDP].dport))
                 with self.lock:
+                    self.apply_tracking_requests()
                     if not self.enabled:return
                     self.action_flow=(flow[1],flow[0],flow[3],flow[2]) if incoming else flow
                     # ChangeCluster can arrive on the old connection; the next
@@ -1536,7 +1565,17 @@ class IntegratedCapture:
                 except Exception as ex:
                     with self.lock:self.status='Erro local: '+str(ex)[:140]
             with self.lock:self.status='Escutando UDP 5056; identificação automática de cidade'
-            while not self.stop_event.is_set():sniff(iface=ifaces,filter='udp port 5056',store=False,timeout=1,prn=packet)
+            # Keep Npcap sockets open; recreating every interface every second
+            # wastes CPU, causes gaps and competes with the market worker.
+            ready=threading.Event()
+            sniffer=AsyncSniffer(iface=ifaces,filter='udp port 5056',store=False,prn=packet,started_callback=ready.set)
+            sniffer.start()
+            while sniffer.thread.is_alive():
+                if self.stop_event.wait(.25) and ready.is_set():
+                    if sniffer.running:sniffer.stop(join=True)
+                    break
+                if self.stop_event.is_set() and not ready.is_set():ready.wait(.10)
+            sniffer.join()
             with self.lock:self.status='Captura parada'
         except ModuleNotFoundError as ex:
             with self.lock:
@@ -1858,7 +1897,8 @@ def market_from_payload(cfg,ids,data,warnings):
         if field!='history':
             p[field]=value if recent(stamp,cfg['idade_max_horas']) else 0
             p[field+'_date']=stamp
-    for (uid,city,q,field),obs in local_price_records(cfg,ids).items():
+    local=local_price_records(cfg,ids)
+    for (uid,city,q,field),obs in local.items():
         if q!=1:continue
         p=prices.setdefault((uid,city),{});p.setdefault('local_quotes',{})[field]=obs
         display=p.setdefault('display_quotes',{});old=display.get(field,{})
@@ -1870,17 +1910,19 @@ def market_from_payload(cfg,ids,data,warnings):
     validate_prices(prices,history)
     if cfg.get('_all_qualities'):
         save_quality_prices(cfg,ids,data['prices'])
-    attach_quality_prices(cfg,prices,ids,data.get('history',[]))
+    attach_quality_prices(cfg,prices,ids,data.get('history',[]),local_snapshot=local)
     if not prices and warnings:raise RuntimeError('Nenhuma cotação recebida: '+warnings[0])
     return prices,vols,warnings
 
 
 
-def attach_quality_prices(cfg,prices,ids,history_rows=None):
+def attach_quality_prices(cfg,prices,ids,history_rows=None,local_snapshot=None):
     allowed=set(cfg['cidades_compra']+cfg['cidades_venda']);ids=set(ids);byq={q:{} for q in range(2,6)};refs_history={};groups={}
     if not ids:return
     # Preserve history/volume during local refresh, without refreshing its date.
-    for k,p in list(prices.items()):
+    all_cities=allowed|set(CITIES)
+    existing=prices.items() if len(ids)*len(all_cities)>=len(prices) else (((u,c),prices.get((u,c),{})) for u in ids for c in all_cities)
+    for k,p in existing:
         if k[0] not in ids:continue
         for q,v in p.get('quality_quotes',{}).items():
             q=int(q)
@@ -1893,7 +1935,7 @@ def attach_quality_prices(cfg,prices,ids,history_rows=None):
         old=display.get(f,{})
         if not old or (quote_timestamp(stamp) or 0)>(quote_timestamp(old.get('stamp')) or 0) or str(old.get('source','')).startswith(LOCAL_SOURCE):
             display[f]=dict(price=value,stamp=stamp,source=src)
-    for (u,c,q,f),obs in local_price_records(cfg,ids).items():
+    for (u,c,q,f),obs in (local_price_records(cfg,ids) if local_snapshot is None else local_snapshot).items():
         if q not in byq:continue
         entry=byq[q].setdefault((u,c),{});display=entry.setdefault('display_quotes',{});old=display.get(f,{})
         if not old or ((quote_timestamp(obs['stamp']) or 0)>(quote_timestamp(old.get('stamp')) or 0) and obs.get('active')) or str(old.get('source','')).startswith(LOCAL_SOURCE):display[f]=obs
@@ -1921,10 +1963,11 @@ def attach_quality_prices(cfg,prices,ids,history_rows=None):
             entry['flow']=flow
             entry['volume']=flow['avg']
             refs_history[q,k]=flow['median']
-    if saved_history:
+    for offset in range(0,len(saved_history),3000):
+        chunk=saved_history[offset:offset+3000]
         with _CACHE_LOCK,db_session() as db:
-            hist.prices(db,((a,b,c,q,k,p,t,z) for a,b,c,q,k,p,stamp,t,z in saved_history))
-            db.executemany('INSERT INTO ama_quality_quotes VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(server,uid,city,quality,field) DO UPDATE SET price=excluded.price,stamp=excluded.stamp,ts=excluded.ts,source=excluded.source WHERE excluded.ts>ama_quality_quotes.ts',saved_history)
+            hist.prices(db,((a,b,c,q,k,p,t,z) for a,b,c,q,k,p,stamp,t,z in chunk))
+            db.executemany('INSERT INTO ama_quality_quotes VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(server,uid,city,quality,field) DO UPDATE SET price=excluded.price,stamp=excluded.stamp,ts=excluded.ts,source=excluded.source WHERE excluded.ts>ama_quality_quotes.ts',chunk)
     for q,entries in byq.items():
         for k,entry in entries.items():
             for f in LOCAL_FIELDS:
@@ -1958,7 +2001,7 @@ class PriceGuard:
     """Read-only triage; quote/book paths use the same references. No invented prices."""
     def __init__(self,prices,items=None,cities=CITIES):
         self.entries=prices;self.groups={}
-        self.reason=lru_cache(maxsize=65536)(self.reason)
+        self._reasons={}
         it=prices.items() if items is None else (((u,c),prices.get((u,c),{})) for u in items for c in cities)
         for (u,c),p in it:
             if p and c!='Black Market':self.groups.setdefault(u,{})[c]=p
@@ -1972,6 +2015,12 @@ class PriceGuard:
             self.context[u]=(historic,{f:market_consensus(v) for f,v in fields.items()},market_consensus(combined),fields,combined)
     def reason(self,u,c,f,value,book=False):
         value=positive_number(value)
+        key=u,c,f,value,book
+        if key not in self._reasons:
+            if len(self._reasons)>=65536:self._reasons.clear()
+            self._reasons[key]=self._reason(u,c,f,value,book)
+        return self._reasons[key]
+    def _reason(self,u,c,f,value,book=False):
         if not value:return ''
         p=self.entries.get((u,c),{});source=p.get('reference_source','Histórico local (7 dias)')
         local=positive_number(p.get('reference')) if source=='Histórico local (7 dias)' else 0
@@ -2022,7 +2071,7 @@ def affected_products(recipes,changed):
 def live_merge(cfg,previous,changed,check_expiry=True):
     # Só os registros efetivamente observados são usados. Não renova histórico,
     # não busca API e não promove uma página parcial a livro de ofertas.
-    prices=dict(previous);changed=set(changed);touch=set(changed)
+    changed=set(changed);touch=set(changed)
     if check_expiry:
         for (uid,city),p in previous.items():
             for f in LOCAL_FIELDS:
@@ -2032,6 +2081,7 @@ def live_merge(cfg,previous,changed,check_expiry=True):
         for (uid,city),p in previous.items():
             if any(v.get(f) and (not recent(v.get(f+'_date'),cfg['idade_max_horas']) or (v.get('display_quotes',{}).get(f,{}).get('expiry') or math.inf)<=time.time()) for v in p.get('quality_quotes',{}).values() for f in LOCAL_FIELDS):touch.add(uid)
     if not touch:return previous,touch
+    prices=dict(previous)
     allowed=set(CITIES)
     local=local_price_records({**cfg,'cidades_compra':CITIES,'cidades_venda':CITIES},touch)
     for uid in touch:
@@ -2056,7 +2106,8 @@ def live_merge(cfg,previous,changed,check_expiry=True):
     refs={k:p['reference'] for k,p in subset.items() if p.get('reference') and p.get('reference_source')=='Histórico local (7 dias)'}
     validate_prices(subset,refs)
     for k in subset:prices[k]=dict(prices[k])
-    attach_quality_prices(cfg,prices,touch)
+    selected_cities=set(cfg['cidades_compra']+cfg['cidades_venda'])
+    attach_quality_prices(cfg,prices,touch,local_snapshot={k:v for k,v in local.items() if k[1] in selected_cities})
     return prices,touch
 
 
@@ -2159,7 +2210,7 @@ def snapshot_write(rows,previous,n,skipped,warnings,names,prices,cfg,volumes=Non
     with _CACHE_LOCK,db_session() as db:db.execute('INSERT OR REPLACE INTO snapshots VALUES (?,?)',('full_v517',blob))
 
 def snapshot_read():
-    with _CACHE_LOCK,db_session() as db:row=db.execute("SELECT data FROM snapshots WHERE name='full_v517'").fetchone()
+    with db_session() as db:row=db.execute("SELECT data FROM snapshots WHERE name='full_v517'").fetchone()
     return unpacked(row[0]) if row else None
 
 def rrr(cfg,r,city,focus):
@@ -2200,6 +2251,19 @@ def risk_label(row):
     return '—'
 
 def analyze(cfg,recipes,prices,volumes,progress=lambda s:None,targets=None):
+    if targets is not None:
+        targets=list(dict.fromkeys(targets))
+        if not targets:return []
+    if targets is not None and len(targets)<len(recipes)*.75:
+        needed=set(targets);pending=list(targets)
+        while pending:
+            for recipe in recipes.get(pending.pop(),()):
+                for mat in set(recipe.get('mats',{}))|set(recipe.get('fixed',{})):
+                    if mat not in needed:needed.add(mat);pending.append(mat)
+        # Keep every city for every input, including the references needed by
+        # PriceGuard. No recipe, quote, quality or destination is discarded.
+        if len(needed)<len(recipes)*.75:
+            prices={k:v for k,v in prices.items() if k[0] in needed}
     rows=analyze_normal(cfg,recipes,prices,volumes,progress,targets)
     # Qualidades diferentes são ativos distintos: revenda com preço real da
     # mesma qualidade; craft continua normal (não há distribuição comprovada de qualidade).
@@ -2397,6 +2461,8 @@ def analyze_normal(cfg,recipes,prices,volumes,progress=lambda s:None,targets=Non
         if r['flow']:r['volume']=r['flow']['avg']
         r['price_time']=quote_timestamp(r.get('stamp'))
         dm.assess(r,cfg,now)
+    purchased.cache_clear();refined.cache_clear()
+    production=None  # break the recursive closure before the next large analysis
     return results
 
 class OrderBooks(dict):
@@ -2432,7 +2498,7 @@ def parse_books(payload,ids,cities,hours,quality=1):
 
 def local_books(cfg,ids,quality=1):
     books=OrderBooks();now=time.time();hours=cfg['idade_max_ofertas_horas'];allowed=set(cfg['cidades_compra']+cfg['cidades_venda']);groups={};ids=sorted(set(ids))
-    with _CACHE_LOCK,db_session() as db:
+    with db_session() as db:
         for i in range(0,len(ids),400):
             chunk=ids[i:i+400]
             for u,c,side,p,n,expiry,seen in db.execute('SELECT uid,city,side,price,amount,expiry,seen FROM ama_capture_orders WHERE server=? AND quality=? AND uid IN ('+','.join('?' for _ in chunk)+')',[cfg['servidor'],quality,*chunk]):
@@ -2656,7 +2722,7 @@ def apply_depth_result(row, data, source='automática'):
     row['price_time']=quote_timestamp(row.get('stamp'))
 
 
-def automatic_depth(cfg, rows, prices, progress=lambda s:None, fetch=None):
+def automatic_depth(cfg, rows, prices, progress=lambda s:None, fetch=None, copy_selected=False):
     """Valida alternativas selecionadas, nunca considera o estoque compartilhado entre alternativas."""
     fetch=fetch or fetch_books
     max_items=int(cfg.get('auto_orderbook_items',30)); warnings=[]
@@ -2686,6 +2752,11 @@ def automatic_depth(cfg, rows, prices, progress=lambda s:None, fetch=None):
         uid=(r['uid'],r.get('quality',1))
         if uid in selected and counts[uid]<8 and r['key'] not in chosen_keys and (set(r['plan'])|{r['uid']})<=ids:
             chosen.append(r);chosen_keys.add(r['key']);counts[uid]+=1
+    if copy_selected:
+        copies={id(r):dict(r) for r in chosen}
+        chosen=[copies[id(r)] for r in chosen]
+        for i,row in enumerate(rows):
+            if id(row) in copies:rows[i]=copies[id(row)]
     progress(f'Validação automática: {len(chosen)} estratégias, {len(ids)} IDs únicos')
     try:books=fetch({**cfg,'_book_qualities':any(r.get('quality',1)>1 for r in chosen)},ids,progress)
     except UpdateCancelled:raise
@@ -2785,7 +2856,7 @@ def installation_checks():
     """Local checks only. No network, no packet capture, no user data collected."""
     def scapy_check():
         import scapy
-        from scapy.all import sniff, UDP, IP, IPv6, conf, get_working_ifaces
+        from scapy.all import AsyncSniffer, UDP, IP, IPv6, conf, get_working_ifaces
         return scapy.__version__
     def pillow_check():
         from PIL import Image, ImageTk, __version__
@@ -2827,6 +2898,88 @@ def network_driver_check():
     except Exception as ex:return 'Npcap registrado; falha ao consultar interfaces: '+str(ex)
 
 
+class MarketView:
+    """Snapshot of data only; no widget calls from filtering workers."""
+    def __init__(self,names,prices,previous):
+        self.names=names;self.last_prices=prices;self.previous=previous;self.names_cache={}
+    def name(self,uid):
+        if uid not in self.names_cache:self.names_cache[uid]=display_name(uid,self.names)
+        return self.names_cache[uid]
+
+    def sheet_cell(self,r,k,status):
+        if k in ('demand','rating','safe','trend','active_days','turnover'):
+            flow=r.get('flow') or {}
+            if k=='demand':v=flow.get('label','Sem dados')
+            elif k=='rating':v=r.get('rating','—')
+            elif k=='trend':v=flow.get('change')
+            elif k=='active_days':v=flow.get('active')
+            else:v=r.get(k)
+            number=isinstance(v,(int,float))
+            return {},v,number,(money(v,2 if k in ('trend','turnover') else 0) if number else v or '—')
+        if k in ('kg','load','profitkg'):
+            v=hist.weight_cell(r,k)
+            return {},v,v is not None,money(v,2 if k=='profitkg' else 4)
+        obs=observed_quote_for_row(r,self.last_prices) if k in ('raw_quote','raw_age','raw_source') else {}
+        v=('Captura AMA' if str(obs.get('source','')).startswith(LOCAL_SOURCE) else obs.get('source')) if k=='raw_source' else obs.get('price') if k=='raw_quote' else quote_age(obs.get('stamp')) if k=='raw_age' and obs else None if k=='raw_age' else quote_age(r.get('stamp')) if k=='age' and r.get('price') is not None else family_label(r['cat']) if k=='cat' else (r['profit']-self.previous.get(r['key'],0) if r['profit'] is not None and self.previous.get(r['key']) is not None else None) if k=='delta' else status if k=='status' else QUALITY_LABELS.get(r.get('quality',1),'—') if k=='quality' else risk_label(r) if k=='risk' else r.get(k)
+        number=isinstance(v,(int,float));txt='—' if v is None or v=='' else (f'{v:,.1f}' if k in ('roi','spf','volume','profit','cost','delta') else f'{v:,.0f}').replace(',','_').replace('.',',').replace('_','.') if number else str(v)
+        return obs,v,number,txt
+
+    def sheet_labels(self,r,k):
+        if k=='uid':return (self.name(r['uid']),)
+        if k in ('buycities','prodcities','dest'):
+            cities=(r.get(k),) if k=='dest' else r.get(k) or ()
+            if k=='prodcities' and cities and r.get('city'):
+                cities=(r['city'],*cities)
+            return tuple(dict.fromkeys(CITY_LABEL.get(c,c) for c in cities if c)) or (EMPTY,)
+        if k=='op':
+            op=r['op']
+            if op not in ('Revenda','Cotação','Sem dados'):
+                op+=' • '+('com foco' if r.get('final_focus') else 'sem foco final')
+            return (op,)
+        text=self.sheet_cell(r,k,result_label(r) if k=='status' else None)[3]
+        return (EMPTY if text=='—' else text,)
+
+    def filter(self,all_rows,params,rules,order,cancel=None):
+        q,kind,cat,status,sort,enc,base,group,quality_filter,top_only,unique_routes=params
+        labels={}
+        sheet=Filters(self.sheet_labels);sheet.rules=dict(rules);sheet.order=order
+        key={'Oportunidades':'priority','Lucro conservador':'safe','Cabeçalho':'total','Lucro lote':'total','Lucro unitário':'profit','ROI':'roi','Prata/foco':'spf','Volume':'volume','Nome':'uid'}[sort]
+        rows=[]
+        for i,r in enumerate(all_rows):
+            if i%512==0 and cancel is not None and cancel.is_set():return None
+            if top_only and r.get('rating')!='Priorizar':continue
+            if kind!='Todas' and not r['op'].startswith(kind):continue
+            if cat!='Todas' and r['cat']!=cat and production_family(r['cat'])!=cat:continue
+            if enc!='Todos' and enc!=f'.{enchant_level(r["uid"])}':continue
+            if quality_filter!='Todas' and quality_filter!=QUALITY_LABELS.get(r.get('quality',1)):continue
+            if group and family_group(r['cat'])!=group:continue
+            if status!='Todos' and result_label(r)!=status:continue
+            if base=='Com ofertas' and r.get('depth') not in ('Livro observado','Compra observada','Captura parcial','Compra parcial'):continue
+            if base not in ('Todas','Com ofertas') and r.get('depth')!=base:continue
+            if q or sort=='Nome':
+                uid=r['uid']
+                if uid not in labels:labels[uid]=norm_text(self.name(uid))
+                if q and q not in norm_text(' '.join([uid,labels[uid],r['city'],r['dest'],family_label(r['cat']),*r['buycities'],*r['prodcities']])):continue
+            rows.append(r)
+        base_rows=rows
+        if sheet.rules:
+            rules=tuple(sheet.rules.items());rows=[]
+            for i,r in enumerate(base_rows):
+                if i%512==0 and cancel is not None and cancel.is_set():return None
+                if all(rule.allows(self.sheet_labels(r,k),k) for k,rule in rules):rows.append(r)
+        else:rows=base_rows.copy()
+        if unique_routes:
+            best={}
+            for r in rows:
+                token=(r['uid'],r.get('quality',1))
+                if token not in best or dm.priority(r)>dm.priority(best[token]):best[token]=r
+            rows=list(best.values())
+        if sheet.order:rows=sheet.sort(rows)
+        elif sort=='Oportunidades':rows.sort(key=dm.priority,reverse=True)
+        elif sort=='Nome':rows.sort(key=lambda r:labels[r['uid']])
+        else:rows.sort(key=lambda r:r.get(key) if r.get(key) is not None else -math.inf,reverse=True)
+        return base_rows,rows,sum(r.get('depth_report') is not None for r in rows)
+
 class App(tk.Tk):
     def __init__(self):
         super().__init__(); self.title('Albion Market Analyzer V'+AMA_LABEL+' (experimental)'); self.geometry('1550x860'); self.minsize(1000,640)
@@ -2836,7 +2989,7 @@ class App(tk.Tk):
         except tk.TclError:pass
         self.cfg=migrate_config(load(CONFIG,{})); self.cfg['mostrar_prejuizo']=True
         self.cfg['bonus_diario'],self.unknown_bonuses=normalize_bonus_map(self.cfg['bonus_diario'])
-        self.sheet=Filters(self.sheet_labels);self.sheet_rows=[];self.rows=[];self.source_report=['Atualize o mercado para ver o relatório de fontes.'];self._name_cache={};self._name_cache_owner=None;self.previous={};self.messages=queue.Queue();self.running=False;self.names={};self.page_index=0;self.filtered=[];self.visible=[]
+        self.sheet=Filters(self.sheet_labels);self.sheet_rows=[];self.rows=[];self.source_report=['Atualize o mercado para ver o relatório de fontes.'];self._name_cache={};self._name_cache_owner=None;self.previous={};self.messages=queue.Queue();self._latest_progress=None;self._poll_expected=None;self._ui_peak=0.;self._update_ui_peak=0.;self.running=False;self.names={};self.page_index=0;self.filtered=[];self.visible=[]
         self.images={};self.icon_pending=set();self.icon_failed=set();self.image_slots={};self.tree_icon_slots={};self.current_icons=set();self.icon_pool=ThreadPoolExecutor(max_workers=6);self.icon_messages=queue.Queue()
         self.tip=None;self.tip_job=None;self.tip_key=None;self.selected_index=None
         global UI_FONT
@@ -3052,8 +3205,7 @@ class App(tk.Tk):
         if r.get('op')=='Revenda':targets={r['uid']:r.get('quality',1)}
         elif r.get('op') in ('Refino','Craft','Refinar + craft'):targets={u:1 for u in r.get('plan',{})}
         self.auto_trade_row=dict(r);self.auto_trade_server=self.cfg['servidor'];self.auto_trade_signature=None
-        with _CACHE_LOCK,db_session() as db:db.execute('INSERT INTO ama_auto_sessions VALUES (?,?,?,?)',(self.auto_session,self.auto_trade_server,time.time(),json.dumps(r,default=str)))
-        with self.capture.lock:self.capture.actions.track(self.auto_session,targets,self.auto_trade_server)
+        self.capture.request_tracking(self.auto_session,targets,self.auto_trade_server,(time.time(),json.dumps(r,default=str)))
     def build_auto_purchases(self,parent,r):
         self.begin_auto_trade(r);self.auto_purchase_status=tk.StringVar(value='Aguardando compra confirmada.');self.auto_purchase_total=tk.StringVar(value='');self.auto_purchase_profit=tk.StringVar(value='')
         ttk.Label(parent,text='Compras realizadas • histórico acumulado',style='DetailSection.TLabel').pack(anchor='w')
@@ -3072,32 +3224,49 @@ class App(tk.Tk):
         if self.auto_trade_server!=self.cfg['servidor']:self.auto_purchase_profit.set('Região alterada. Feche os detalhes para iniciar outra operação.');return
         sig=(getattr(self.capture.actions,'trade_revision',0),id(getattr(self,'last_prices',None)),self.auto_session)
         if not force and sig==self.auto_trade_signature:return
-        self.auto_trade_signature=sig;r=self.auto_trade_row
-        with db_session() as db:records=hist.purchases(db,self.auto_trade_server,r)
-        summary,_=totals(records)
-        total=-summary['cash']/10000
-        qty=sum(t['qty'] for t in records)
-        unknown=sum(t['qty'] for t in records if t['raw'] is None)
+        if self.__dict__.get('_purchase_loading',False):return
+        self.auto_trade_signature=sig;self._purchase_loading=True
+        r=self.auto_trade_row;server=self.auto_trade_server;session=self.auto_session
+        cfg=dict(self.cfg);prices=self.__dict__.get('last_prices',{}) if self.__dict__.get('last_cfg',{}).get('servidor')==server else {}
+        names=self.names
+        def work():
+            try:
+                with db_session() as db:records=hist.purchases(db,server,r)
+                summary,_=totals(records);total=-summary['cash']/10000
+                qty=sum(t['qty'] for t in records);unknown=sum(t['qty'] for t in records if t['raw'] is None)
+                rows=[]
+                for i,t in enumerate(records):
+                    a=hist.amounts(t);link=('Oferta '+t['oid']) if t['oid'] and t['raw'] is not None else t['origin']
+                    rows.append((datetime.fromtimestamp(t['seen']).strftime('%d/%m/%Y %H:%M:%S'),
+                        display_name(t['uid'],names),QUALITY_LABELS.get(t['quality'],t['quality']),
+                        CITY_LABEL.get(t['city'],t['city']),money(t['qty']),fmt(t['raw']),fmt(-a['cash'] if a else None),link))
+                text=f'{qty:,} unidades registradas • gasto identificado: {money(total,2)} pratas'+(f' • {unknown} un. sem preço identificado' if unknown else (f' • custo médio {money(total/qty,2)}/un.' if qty and r.get('op')=='Revenda' else ''))
+                if not qty:profit_text='Nenhuma compra registrada para esta seleção.'
+                elif unknown:profit_text='Lucro do lote indisponível: há compras registradas sem preço identificado.'
+                elif r.get('op')!='Revenda':profit_text='Gasto com insumos registrado. Lucro de fabricação depende da produção, taxas e retorno efetivos; não calculado como lucro real.'
+                elif any(t['session']!=session for t in records):profit_text='Total histórico do item e qualidade, em todas as cidades. Pode incluir unidades já vendidas. Consulte Histórico para ver entradas e saídas.'
+                else:
+                    u=r['uid'];q=r.get('quality',1);method=r.get('method');allcfg={**cfg,'cidades_compra':CITIES,'cidades_venda':CITIES}
+                    b=local_books(allcfg,[u],q) if method=='Direta' else None
+                    ds=ama_destinations(cfg,u,q,qty,prices,method,b,limit=None);d=next((x for x in ds if x['city']==r.get('dest')),None)
+                    if d:
+                        trans=cfg['transporte_un']*qty;profit=d['net']-total-trans
+                        profit_text=f"Destino: {CITY_LABEL.get(d['city'],d['city'])} • venda líquida prevista: {money(d['net'],2)} • transporte configurado: {money(trans,2)}\nLucro previsto: {money(profit,2)} pratas • {d['note']}. Lucro realizado somente após venda efetiva."
+                    else:profit_text='Destino planejado sem cotação válida para o lote. Nenhum lucro presumido.'
+                self.messages.put(('purchase_view',(sig,rows,text,profit_text,None)))
+            except Exception as exc:self.messages.put(('purchase_view',(sig,[],None,None,str(exc))))
+        threading.Thread(target=work,daemon=True).start()
+
+    def apply_purchase_view(self,data):
+        self._purchase_loading=False
+        sig,rows,total,profit,error=data
+        if self.auto_session!=sig[2] or self.auto_purchase_tree is None or not self.auto_purchase_tree.winfo_exists():return
+        if error:
+            self.auto_purchase_status.set('Leitura temporariamente indisponível: '+error[:120]);self.auto_trade_signature=None;return
         tree=self.auto_purchase_tree;tree.clear_rows()
-        for i,t in enumerate(records):
-            a=hist.amounts(t)
-            link=('Oferta '+t['oid']) if t['oid'] and t['raw'] is not None else t['origin']
-            tree.insert('','end',values=(datetime.fromtimestamp(t['seen']).strftime('%d/%m/%Y %H:%M:%S'),
-                display_name(t['uid'],self.names),QUALITY_LABELS.get(t['quality'],t['quality']),
-                CITY_LABEL.get(t['city'],t['city']),money(t['qty']),fmt(t['raw']),fmt(-a['cash'] if a else None),link),
-                tags=('odd' if i%2 else 'even',))
-        self.auto_purchase_total.set(f'{qty:,} unidades registradas • gasto identificado: {money(total,2)} pratas'+(f' • {unknown} un. sem preço identificado' if unknown else (f' • custo médio {money(total/qty,2)}/un.' if qty and r.get('op')=='Revenda' else '')))
-        if not qty:self.auto_purchase_profit.set('Nenhuma compra registrada para esta seleção.');return
-        if unknown:self.auto_purchase_profit.set('Lucro do lote indisponível: há compras registradas sem preço identificado.');return
-        if r.get('op')!='Revenda':self.auto_purchase_profit.set('Gasto com insumos registrado. Lucro de fabricação depende da produção, taxas e retorno efetivos; não calculado como lucro real.');return
-        if any(t['session']!=self.auto_session for t in records):
-            self.auto_purchase_profit.set('Total histórico do item e qualidade, em todas as cidades. Pode incluir unidades já vendidas. Consulte Histórico para ver entradas e saídas.')
-            return
-        cfg=dict(self.cfg);u=r['uid'];q=r.get('quality',1);method=r.get('method');prices=getattr(self,'last_prices',{}) if getattr(self,'last_cfg',{}).get('servidor')==cfg['servidor'] else {};allcfg={**cfg,'cidades_compra':CITIES,'cidades_venda':CITIES};b=local_books(allcfg,[u],q) if method=='Direta' else None
-        ds=ama_destinations(cfg,u,q,qty,prices,method,b,limit=None);d=next((x for x in ds if x['city']==r.get('dest')),None)
-        if not d:self.auto_purchase_profit.set('Destino planejado sem cotação válida para o lote. Nenhum lucro presumido.');return
-        trans=cfg['transporte_un']*qty;profit=d['net']-total-trans
-        self.auto_purchase_profit.set(f"Destino: {CITY_LABEL.get(d['city'],d['city'])} • venda líquida prevista: {money(d['net'],2)} • transporte configurado: {money(trans,2)}\nLucro previsto: {money(profit,2)} pratas • {d['note']}. Lucro realizado somente após venda efetiva.")
+        for i,row in enumerate(rows):tree.insert('','end',values=row,tags=('odd' if i%2 else 'even',))
+        self.auto_purchase_total.set(total);self.auto_purchase_profit.set(profit)
+
     def auto_tick(self,rev,revision,status,candidate):
         srv=self.cfg['servidor'];self._chest_candidate=candidate;self._chest_candidate_server=srv
         if self.auto_page=='Histórico' and revision!=getattr(self,'ledger_revision',0) and not _CACHE_LOCK.locked():
@@ -3130,6 +3299,10 @@ class App(tk.Tk):
             self.auto_chest_busy=False
             if gen!=self.auto_chest_generation or srv!=self.cfg['servidor']:continue
             if kind=='error':self.chest_note.set('Não foi possível comparar: '+value[:150]);self.auto_chest_stamp=None;continue
+            if self.auto_page!='Baú':
+                self._chest_ready=(gen,srv,value)
+                continue
+            self._chest_ready=None
             self.chest_tree.clear_rows()
             self.chest_details.clear();self.chest_summary.set(f'{len(value)} linhas de itens  |  {money(sum(r[1] for r in value))} unidades  |  {sum(r[2][2]!="—" for r in value)} com destino ou referência')
             for i,(_,n,row,info) in enumerate(value):
@@ -3147,7 +3320,7 @@ class App(tk.Tk):
             if snap and snap[2]>=self.auto_started_at and any(u for u,i,q,n in snap[3]):
                 sig=(self.cfg['servidor'],snap[1],snap[2])
                 if sig!=self.auto_query_seen and now>=self.auto_query_retry_at and self.auto_chest_query(snap):self.auto_query_seen=sig
-        if self.auto_page=='Detalhes' and self.auto_session and not _CACHE_LOCK.locked():
+        if self.auto_page=='Detalhes' and self.auto_session and getattr(self,'detail_tab_label',None)=='Compras realizadas':
             self.auto_purchase_refresh(force=False)
 
     def build_system_diagnostics(self,side):
@@ -3171,6 +3344,7 @@ class App(tk.Tk):
     def refresh_system_diagnostics(self):
         if self._system_diag_busy:return
         self._system_diag_busy=True
+        timing=f'Interface — maior atraso observado nesta sessão: {self._ui_peak*1000:.0f} ms; durante atualização: {self._update_ui_peak*1000:.0f} ms. (Inclui atrasos do sistema/Windows.)\nOperações em memória: {len(self.rows):,}; resultados filtrados: {len(self.filtered):,}.'
         result=queue.Queue()
         def work():
             try:
@@ -3181,7 +3355,7 @@ class App(tk.Tk):
                     lines+=['Banco SQLite: acesso local OK']
                 except Exception as ex:lines+=['Banco SQLite: falha — '+str(ex)]
                 status,packets,n,last,rejected,enc=self.capture.snapshot()
-                lines+=['','Captura AMA: '+status,f'Pacotes recebidos: {packets} | Ofertas processadas: {n}',f'Rejeitadas: {rejected} | Mensagens cifradas: {enc}', 'Última oferta: '+(datetime.fromtimestamp(last).strftime('%d/%m/%Y %H:%M:%S') if last else 'nenhuma nesta sessão'), '', 'Se os pacotes aumentam mas as ofertas não, atravesse um portal para identificar a cidade e consulte o mercado. A captura não lê mensagens cifradas.','A coleta automática de baús e compras ainda não foi validada.','',self.capture.action_report()]
+                lines+=['',timing,'','Captura AMA: '+status,f'Pacotes recebidos: {packets} | Ofertas processadas: {n}',f'Rejeitadas: {rejected} | Mensagens cifradas: {enc}', 'Última oferta: '+(datetime.fromtimestamp(last).strftime('%d/%m/%Y %H:%M:%S') if last else 'nenhuma nesta sessão'), '', 'Se os pacotes aumentam mas as ofertas não, atravesse um portal para identificar a cidade e consulte o mercado. A captura não lê mensagens cifradas.','A coleta automática de baús e compras ainda não foi validada.','',self.capture.action_report()]
             except Exception as ex:lines=['Falha no diagnóstico: '+str(ex)]
             result.put('\n'.join(lines))
         def poll():
@@ -3212,6 +3386,8 @@ class App(tk.Tk):
             self.update_panel.cancel.set()
         if hasattr(self,'avalon_panel'):self.avalon_panel.shutdown()
         if hasattr(self,'fame_panel'):self.fame_panel.shutdown()
+        if self.__dict__.get('_filter_cancel',None) is not None:self._filter_cancel.set()
+        if self.__dict__.get('_snapshot_cancel') is not None:self._snapshot_cancel.set()
         self.capture.stop();_CANCEL.set();self.icon_pool.shutdown(wait=False,cancel_futures=True);self.destroy()
     def confirm_capture(self):
         city=self.capture_city.get();self.capture.set_context(self.cfg['servidor'],city if city in CITIES else None);self.capture.start()
@@ -3237,12 +3413,13 @@ class App(tk.Tk):
         if self.local_pending and self.last_volumes is None and not self.running:self.freshness.set('Captura salva • faça uma atualização completa para iniciar recálculos ao vivo')
         try:self.auto_tick(rev,revision,chest_state,candidate)
         except Exception as ex:self.chest_status.set('Acompanhamento indisponível: '+str(ex)[:140])
-        if self.live_enabled.get() and not self.running and not self.local_running and not getattr(self,'auto_query_busy',False) and not getattr(self,'depth_running',False) and self.quantity_editor is None and self.last_volumes is not None and self.rows and getattr(self,'last_cfg',{}).get('servidor')==self.cfg['servidor'] and time.monotonic()-self.live_last>=12:
+        if self.live_enabled.get() and self.auto_page in ('Mercado','Detalhes') and self.state()!='iconic' and not self.running and not self.local_running and not getattr(self,'auto_query_busy',False) and not getattr(self,'depth_running',False) and self.quantity_editor is None and self.last_volumes is not None and self.rows and getattr(self,'last_cfg',{}).get('servidor')==self.cfg['servidor'] and time.monotonic()-self.live_last>=12:
             if self.local_pending or self.live_seed or time.monotonic()-self.live_last>=60:self.start_local_refresh()
         self.after(1500,self.capture_tick)
     def start_local_refresh(self):
         self.local_running=True;self.live_last=time.monotonic();changed=set(self.local_pending);self.local_pending.clear();seed=self.live_seed;self.live_seed=False
         cfg=dict(self.last_cfg);prices=self.last_prices;vols=self.last_volumes
+        old_rows=self.rows;old_previous=self.previous
         check_expiry=seed or time.monotonic()-self.live_expired_at>=60
         if check_expiry:self.live_expired_at=time.monotonic()
         def work():
@@ -3256,7 +3433,17 @@ class App(tk.Tk):
                     automatic_depth({**cfg,'auto_orderbook_items':min(20,cfg['auto_orderbook_items'])},rows,p,fetch=lambda c,ids,progress:all_local_books(c,ids,range(1,6) if c.get('_book_qualities') else (1,)))
                     for r in rows:
                         if r.get('depth')=='Não verificado':r['depth']='Estimado';r['validation']='Cotações reais; captura parcial insuficiente para validar o lote. '+('; '.join(r.get('risk_notes',[])))
-                self.messages.put(('live',(prices,p,targets,rows,changed)))
+                if targets:
+                    manual={r['key']:r['qty'] for r in old_rows if r['uid'] in targets and (r.get('depth')=='Simulação' or 'quantidade manual' in r.get('validation',''))}
+                    for row in rows:
+                        q=manual.get(row['key'])
+                        if q:
+                            try:row.update(simulate_quantity(cfg,row,q));dm.assess(row,cfg,time.time())
+                            except ValueError:pass
+                    merged=[r for r in old_rows if r['uid'] not in targets]+rows
+                    previous={k:v for k,v in old_previous.items() if k.split('|',1)[0] not in targets}
+                else:merged=old_rows;previous=old_previous
+                self.messages.put(('live',(prices,p,targets,rows,changed,merged,previous)))
             except Exception as ex:self.messages.put(('live_error',(changed,str(ex))))
         threading.Thread(target=work,daemon=True).start()
     def show_local(self):
@@ -3295,7 +3482,11 @@ class App(tk.Tk):
         for n,p in self.pages.items():
             p.pack_forget();self.navbuttons[n].configure(style='Active.Nav.TButton' if n==name else 'Nav.TButton')
         self.pages[name].pack(fill='both',expand=True);self.auto_page=name
-        if name=='Baú':self.auto_chest_refresh(True)
+        if name=='Baú':
+            ready=self.__dict__.get('_chest_ready',None)
+            if ready and ready[1]==self.cfg['servidor']:
+                gen,srv,value=ready;self._chest_ready=None;self.auto_chest_queue.put(('view',gen,srv,value))
+            else:self.auto_chest_refresh(True)
         if name=='Histórico':
             self.ledger.refresh()
             self.ledger_revision=getattr(self.capture.actions,'trade_revision',0)
@@ -3348,10 +3539,36 @@ class App(tk.Tk):
                 elif x>=edge+w-26:self.toggle_column(key)
                 else:
                     self.hide_tip()
-                    self.sheet.popup(self,key,dict((k,l) for k,l,_ in self.all_cols)[key],self.sheet_rows,
-                                     event.x_root,self.header.winfo_rooty()+38,self.sheet_changed)
+                    self.open_market_filter(key,event.x_root,self.header.winfo_rooty()+38)
                 break
             edge+=w
+    def open_market_filter(self,key,x,y):
+        if self.__dict__.get('_filter_running',False):
+            self.sheet_status.set('Aguarde o filtro atual terminar; a interface continua disponível.')
+            return
+        title=dict((k,l) for k,l,_ in self.all_cols)[key]
+        if len(self.sheet_rows)<3000:
+            self.sheet.popup(self,key,title,self.sheet_rows,x,y,self.sheet_changed);return
+        self._choice_generation=self.__dict__.get('_choice_generation',0)+1
+        seq=self._choice_generation;gen=self.__dict__.get('_filter_generation',0)
+        view=MarketView(self.names,self.__dict__.get('last_prices',{}),self.previous)
+        filters=Filters(view.sheet_labels);filters.rules=dict(self.sheet.rules);filters.order=self.sheet.order
+        data=self.sheet_rows
+        self.sheet_status.set('Preparando valores da coluna '+title+'…')
+        if self.__dict__.get('_choice_running',False):
+            self._choice_pending=(seq,gen,key,title,x,y,filters,data);return
+        self._choice_pending=(seq,gen,key,title,x,y,filters,data)
+        self.start_choice_worker()
+
+    def start_choice_worker(self):
+        if self.__dict__.get('_choice_running',False) or self.__dict__.get('_choice_pending',None) is None:return
+        seq,gen,key,title,x,y,filters,data=self._choice_pending;self._choice_pending=None;self._choice_running=True
+        def work():
+            try:options=filters.choices(data,key);error=None
+            except Exception as exc:options=[];error=str(exc)
+            self.messages.put(('filter_choices',(seq,gen,key,title,x,y,options,error)))
+        threading.Thread(target=work,daemon=True).start()
+
     def hide_tip(self):
         if self.tip_job:self.after_cancel(self.tip_job);self.tip_job=None
         if self.tip:self.tip.destroy();self.tip=None
@@ -3457,38 +3674,18 @@ class App(tk.Tk):
             # Apenas a letra, sem imagens de capas ou brasões.
         c=citylist[0];text=CITY_LABEL.get(c,c)+(f'  +{len(citylist)-1} cidade(s)' if multi else '')
         self.table.create_text(x+8 if multi else x+43,y+19 if multi else y,text=text,anchor='w',fill='#47311f',font=(UI_FONT,9 if multi else 10))
+    def view_model(self):
+        prices=self.__dict__.get('last_prices')
+        view=self.__dict__.get('_market_view',None)
+        if view is None or view.names is not self.names or view.last_prices is not prices or view.previous is not self.previous:
+            view=self._market_view=MarketView(self.names,prices if prices is not None else {},self.previous)
+        return view
+
     def sheet_cell(self,r,k,status):
-        if k in ('demand','rating','safe','trend','active_days','turnover'):
-            flow=r.get('flow') or {}
-            if k=='demand':v=flow.get('label','Sem dados')
-            elif k=='rating':v=r.get('rating','—')
-            elif k=='trend':v=flow.get('change')
-            elif k=='active_days':v=flow.get('active')
-            else:v=r.get(k)
-            number=isinstance(v,(int,float))
-            return {},v,number,(money(v,2 if k in ('trend','turnover') else 0) if number else v or '—')
-        if k in ('kg','load','profitkg'):
-            v=hist.weight_cell(r,k)
-            return {},v,v is not None,money(v,2 if k=='profitkg' else 4)
-        obs=observed_quote_for_row(r,getattr(self,'last_prices',{})) if k in ('raw_quote','raw_age','raw_source') else {}
-        v=('Captura AMA' if str(obs.get('source','')).startswith(LOCAL_SOURCE) else obs.get('source')) if k=='raw_source' else obs.get('price') if k=='raw_quote' else quote_age(obs.get('stamp')) if k=='raw_age' and obs else None if k=='raw_age' else quote_age(r.get('stamp')) if k=='age' and r.get('price') is not None else family_label(r['cat']) if k=='cat' else (r['profit']-self.previous[r['key']] if r['profit'] is not None and r['key'] in self.previous and self.previous[r['key']] is not None else None) if k=='delta' else status if k=='status' else QUALITY_LABELS.get(r.get('quality',1),'—') if k=='quality' else risk_label(r) if k=='risk' else r.get(k)
-        number=isinstance(v,(int,float));txt='—' if v is None or v=='' else (f'{v:,.1f}' if k in ('roi','spf','volume','profit','cost','delta') else f'{v:,.0f}').replace(',','_').replace('.',',').replace('_','.') if number else str(v)
-        return obs,v,number,txt
+        return self.view_model().sheet_cell(r,k,status)
 
     def sheet_labels(self,r,k):
-        if k=='uid':return (display_name(r['uid'],self.names),)
-        if k in ('buycities','prodcities','dest'):
-            cities=(r.get(k),) if k=='dest' else r.get(k) or ()
-            if k=='prodcities' and cities and r.get('city'):
-                cities=(r['city'],*cities)
-            return tuple(dict.fromkeys(CITY_LABEL.get(c,c) for c in cities if c)) or (EMPTY,)
-        if k=='op':
-            op=r['op']
-            if op not in ('Revenda','Cotação','Sem dados'):
-                op+=' • '+('com foco' if r.get('final_focus') else 'sem foco final')
-            return (op,)
-        text=self.sheet_cell(r,k,result_label(r) if k=='status' else None)[3]
-        return (EMPTY if text=='—' else text,)
+        return self.view_model().sheet_labels(r,k)
 
     def reset_sheet_order(self,*args):
         if self.sort.get()=='Cabeçalho':return
@@ -3700,15 +3897,19 @@ class App(tk.Tk):
         ttk.Label(frame,text='Os serviços complementares usam dados do Albion Data Project; não são confirmações independentes. Falhas de fontes opcionais são registradas somente aqui.',wraplength=690).pack(anchor='w',pady=6)
         t=tk.Text(frame,wrap='word',bg='#f0d8b2',fg='#392719',font=(UI_FONT,10));sc=ttk.Scrollbar(frame,command=t.yview);sc.pack(side='right',fill='y');t.pack(fill='both',expand=True);t.configure(yscrollcommand=sc.set);t.insert('end','\n'.join(self.source_report));t.configure(state='disabled')
     def restore_snapshot(self):
+        cancel=self._snapshot_cancel=threading.Event()
+        if self.running:return
         def work():
             try:
                 if CATALOG.exists():
                     try:catalog()
                     except Exception:pass
+                if cancel.is_set():return
                 data=snapshot_read()
-                if data:
+                if data and not cancel.is_set():
                     now=time.time()
-                    for row in data['rows']:
+                    for i,row in enumerate(data['rows']):
+                        if i%1024==0 and cancel.is_set():return
                         if row.get('plan'):
                             row['price_time']=quote_timestamp(row.get('stamp'))
                             dm.assess(row,data['cfg'],now)
@@ -3727,7 +3928,8 @@ class App(tk.Tk):
         if self.local_running:self.status.set('Recálculo local em andamento. Clique novamente após terminar.');return
         if self.running or getattr(self,'depth_running',False):return
         mode='Completo'
-        self.icon_failed.clear();_CANCEL.clear()
+        self.icon_failed.clear();self._latest_progress=None;self._update_ui_peak=0.;_CANCEL.clear()
+        if self.__dict__.get('_snapshot_cancel') is not None:self._snapshot_cancel.set()
         self.running=True;self.btn.configure(state='disabled');self.cancel_btn.configure(state='normal');self.progressbar.start(12);self.started_at=time.monotonic();self.tick_elapsed();cfg=json.loads(json.dumps(self.cfg));self.status.set('Lendo catálogo...')
         self.freshness.set('Lista anterior — atualização em andamento' if self.rows else 'Consultando mercado...')
         def work():
@@ -3748,20 +3950,19 @@ class App(tk.Tk):
                 try:
                     self.messages.put(('status','Carregando nomes em português...'));names=load_names();name_warning=[]
                 except Exception as ex:names={};name_warning=['Traduções indisponíveis: '+str(ex)]
-                def progress(msg):check_cancel();self.messages.put(('status',msg))
+                def progress(msg):check_cancel();self._latest_progress=msg
                 request_cfg=update_request_config(cfg,mode);request_cfg['_all_qualities']=True
-                def primary_preview(p,v,w):
-                    progress('Exibindo resultados AODP; outras fontes ainda serão consultadas...')
-                    early=analyze(cfg,recipes,p,v,progress,targets);check_cancel()
-                    self.messages.put(('primary', (early,{},len(targets),skipped,w+name_warning,names,p,cfg,mode,v)))
                 market_cfg={**request_cfg,'cidades_compra':list(CITIES),'cidades_venda':list(CITIES)}
-                p,v,w=market(market_cfg,ids,progress,primary_preview if market_cfg['_multi_api'] else None);self.messages.put(('sources',market_cfg.get('_source_report',[])));rows=analyze(cfg,recipes,p,v,progress,targets);check_cancel()
+                p,v,w=market(market_cfg,ids,progress);self.messages.put(('sources',market_cfg.get('_source_report',[])))
+                progress('Calculando todas as receitas e qualidades…')
+                rows=analyze(cfg,recipes,p,v,progress,targets);check_cancel()
                 old=load(HISTORY,{});context=json.dumps({'engine':'5.1.7','config':cfg},sort_keys=True)
                 previous={r['key']:old['items'][r['key']] for r in rows if r['key'] in old.get('items',{}) and old.get('bases',{}).get(r['key'])==r.get('depth')} if old.get('context')==context else {}
                 # A interface recebe cópias antes de validar o livro. Só os dicts
                 # externos são alterados pela validação; planos e detalhes são imutáveis.
-                self.messages.put(('preview',([dict(r) for r in rows],previous,len(targets),skipped,w+name_warning,names,p,cfg,mode,v)))
-                w+=automatic_depth(request_cfg,rows,p,progress);check_cancel()
+                self.messages.put(('preview',(rows,previous,len(targets),skipped,w+name_warning,names,p,cfg,mode,v)))
+                rows=list(rows)
+                w+=automatic_depth(request_cfg,rows,p,progress,copy_selected=True);check_cancel()
                 previous={r['key']:old['items'][r['key']] for r in rows if r['key'] in old.get('items',{}) and old.get('bases',{}).get(r['key'])==r.get('depth')} if old.get('context')==context else {}
                 if mode!='Categoria atual':
                     save(HISTORY,{'context':context,'items':{r['key']:r['profit'] for r in rows if r['profit'] is not None},'bases':{r['key']:r.get('depth') for r in rows if r['profit'] is not None}})
@@ -3775,31 +3976,45 @@ class App(tk.Tk):
         self.running=False;self.btn.configure(state='normal');self.cancel_btn.configure(state='disabled');self.progressbar.stop();_CANCEL.clear()
         elapsed=int(time.monotonic()-self.started_at);self.elapsed.set(f'{elapsed//60:02d}:{elapsed%60:02d} decorridos')
     def poll(self):
+        now=time.perf_counter();was_running=self.running
+        if self._poll_expected is not None:
+            delay=max(0.,now-self._poll_expected)
+            self._ui_peak=max(self._ui_peak,delay)
+            if self.running:self._update_ui_peak=max(self._update_ui_peak,delay)
+        latest=self._latest_progress
+        if latest is not None and self.running and not _CANCEL.is_set() and self.status.get()!=latest:self.status.set(latest)
         deadline=time.perf_counter()+.018
         try:
             for _ in range(80):
                 if time.perf_counter()>=deadline:break
                 kind,data=self.messages.get_nowait()
-                if kind=='snapshot':
+                if kind=='market_filter':
+                    gen,keep,result,error=data;self._filter_running=False;self._filter_cancel=None
+                    if gen==self.__dict__.get('_filter_generation',0):
+                        if error:self.sheet_status.set('Filtro indisponível: '+error[:100])
+                        else:self.apply_market_filter(gen,keep,result)
+                    self.start_market_filter()
+                elif kind=='purchase_view':self.apply_purchase_view(data)
+                elif kind=='filter_choices':
+                    seq,gen,key,title,x,y,options,error=data;self._choice_running=False
+                    if seq==self.__dict__.get('_choice_generation',0) and gen==self.__dict__.get('_filter_generation',0) and self.auto_page=='Mercado':
+                        if error:self.sheet_status.set('Valores indisponíveis: '+error[:100])
+                        else:self.sheet.popup(self,key,title,self.sheet_rows,x,y,self.sheet_changed,options=options)
+                    self.start_choice_worker()
+                elif kind=='snapshot':
                     if self.running or self.rows:continue
                     self.rows=data['rows'];self.previous=data['previous'];self.names=data['names'];self.last_prices=data['price_map'];self.last_cfg=data['cfg'];self.last_volumes=data['volume_map'];self.cached_view=True
                     self.update_category_icons();self.refresh();self.freshness.set('Lista salva (não atual): '+data['stamp'][:16].replace('T',' ')+' UTC')
                 elif kind=='live_error':
                     self.local_running=False;self.local_pending.update(data[0]);self.live_last=time.monotonic()+15;self.status.set('Captura preservada; recálculo local indisponível: '+data[1][:100])
                 elif kind=='live':
-                    self.local_running=False;old,p,targets,new,changed=data
+                    self.local_running=False;old,p,targets,new,changed,merged,previous=data
                     if self.last_prices is not old or self.running or getattr(self,'depth_running',False) or self.quantity_editor is not None or self.last_cfg['servidor']!=self.cfg['servidor']:
                         self.local_pending.update(changed);continue
                     self.last_prices=p
                     if targets:
                         # Operações afetadas são novamente triadas; validação de estoque antiga não é reaproveitada.
-                        manual={r['key']:r['qty'] for r in self.rows if r['uid'] in targets and (r.get('depth')=='Simulação' or 'quantidade manual' in r.get('validation',''))}
-                        for r in new:
-                            q=manual.get(r['key'])
-                            if q:
-                                try:r.update(simulate_quantity(self.last_cfg,r,q));dm.assess(r,self.last_cfg,time.time())
-                                except ValueError:pass  # nova quantidade precisa respeitar limites atuais
-                        self.rows=[r for r in self.rows if r['uid'] not in targets]+new;self.last_prices=p;self.previous={k:v for k,v in self.previous.items() if k.split('|',1)[0] not in targets};self.refresh(keep_page=True)
+                        self.rows=merged;self.previous=previous;self.refresh(keep_page=True)
                         self.freshness.set('Dados locais aplicados '+datetime.now().strftime('%H:%M:%S')+' • '+str(len(targets))+' itens recalculados (histórico da última consulta)')
                         if self.detail_row is not None and self.detail_row['uid'] in targets:
                             match=next((r for r in new if r['key']==self.detail_row['key']),None)
@@ -3815,8 +4030,14 @@ class App(tk.Tk):
                 elif kind=='cancelled':
                     self.finish_update();self.freshness.set('Lista anterior/parcial — atualização cancelada');self.status.set('Atualização cancelada; cache recebido preservado.')
                 elif kind in ('primary','preview','done'):
-                    self.rows,self.previous,n,skipped,w,self.names,self.last_prices,self.last_cfg,mode,self.last_volumes=data;self.cached_view=False;self.update_category_icons()
-                    if self.detail_row is not None:self.close_detail()
+                    self.rows,self.previous,n,skipped,w,self.names,self.last_prices,self.last_cfg,mode,self.last_volumes=data;self.cached_view=False
+                    if kind=='done' and hasattr(self,'_category_reps'):self._category_rep_owner=id(self.rows)
+                    self.update_category_icons()
+                    if self.detail_row is not None:
+                        match=next((r for r in self.rows if r['key']==self.detail_row['key']),None)
+                        self.detail_stale=match is None
+                        if match is not None:self.detail_row=match
+                        self.detail_notice.configure(text='Cotações atualizadas. Clique em Reabrir detalhes.' if match is not None else 'Operação não disponível na nova lista. Volte ao mercado.')
                     if kind=='done':self.finish_update();self.live_seed=True
                     self.refresh()
                     if kind=='primary':self.freshness.set('Prévia AODP — consultando fontes complementares...')
@@ -3828,13 +4049,19 @@ class App(tk.Tk):
                             critical=[x for x in w if not x.startswith('Livro de ofertas:')]
                             if critical:messagebox.showwarning('Dados parciais','\n'.join(critical[:5]))
         except queue.Empty:pass
+        finished=time.perf_counter();duration=finished-now
+        self._ui_peak=max(self._ui_peak,duration)
+        if was_running or self.running:self._update_ui_peak=max(self._update_ui_peak,duration)
+        self._poll_expected=finished+.1
         self.after(100,self.poll)
     def update_category_icons(self):
-        reps={}
-        for r in self.rows:
-            uid=r['uid'];cat=r['cat']
-            if enchant_level(uid):continue
-            if uid.startswith('T4_'):reps.setdefault(cat,uid)
+        if self.__dict__.get('_category_rep_owner',None)!=id(self.rows):
+            reps={}
+            for r in self.rows:
+                uid=r['uid'];cat=r['cat']
+                if uid.startswith('T4_') and not enchant_level(uid):reps.setdefault(cat,uid)
+            self._category_reps=reps;self._category_rep_owner=id(self.rows)
+        else:reps=self._category_reps
         for cat,uid in reps.items():
             node='cat:'+cat;old=self.category_assets.get(node)
             if (old in self.icon_failed or not old) and uid not in self.icon_failed:
@@ -3846,39 +4073,40 @@ class App(tk.Tk):
         if self.__dict__.get('refresh_job') is not None:
             self.after_cancel(self.refresh_job);self.refresh_job=None
         if not hasattr(self,'table'):return
-        q=norm_text(self.search.get());kind=self.kind.get();cat=self.cat.get();status=self.result_filter.get();sort=self.sort.get() if self.sheet.order or self.sort.get()!='Cabeçalho' else 'Lucro lote';enc=self.enchant_filter.get();base=self.depth_filter.get();group=self.group_filter;quality_filter=self.quality_filter.get()
-        if self._name_cache_owner is not self.names:self._name_cache.clear();self._name_cache_owner=self.names
-        labels=self._name_cache
-        key={'Oportunidades':'priority','Lucro conservador':'safe','Cabeçalho':'total','Lucro lote':'total','Lucro unitário':'profit','ROI':'roi','Prata/foco':'spf','Volume':'volume','Nome':'uid'}[sort]
-        rows=[]
-        top_only=self.top_only.get()
-        for r in self.rows:
-            if top_only and r.get('rating')!='Priorizar':continue
-            if kind!='Todas' and not r['op'].startswith(kind):continue
-            if cat!='Todas' and r['cat']!=cat and production_family(r['cat'])!=cat:continue
-            if enc!='Todos' and enc!=f'.{enchant_level(r["uid"])}':continue
-            if quality_filter!='Todas' and quality_filter!=QUALITY_LABELS.get(r.get('quality',1)):continue
-            if group and family_group(r['cat'])!=group:continue
-            if status!='Todos' and result_label(r)!=status:continue
-            if base=='Com ofertas' and r.get('depth') not in ('Livro observado','Compra observada','Captura parcial','Compra parcial'):continue
-            if base not in ('Todas','Com ofertas') and r.get('depth')!=base:continue
-            if q or sort=='Nome':
-                uid=r['uid']
-                if uid not in labels:labels[uid]=norm_text(display_name(uid,self.names))
-                if q and q not in norm_text(' '.join([uid,labels[uid],r['city'],r['dest'],family_label(r['cat']),*r['buycities'],*r['prodcities']])):continue
-            rows.append(r)
-        self.sheet_rows=rows
-        rows=self.sheet.apply(rows)
-        if self.unique_routes.get():
-            best={}
-            for r in rows:
-                token=(r['uid'],r.get('quality',1))
-                if token not in best or dm.priority(r)>dm.priority(best[token]):best[token]=r
-            rows=list(best.values())
-        if self.sheet.order:rows=self.sheet.sort(rows)
-        elif sort=='Oportunidades':rows.sort(key=dm.priority,reverse=True)
-        elif sort=='Nome':rows.sort(key=lambda r:labels[r['uid']])
-        else:rows.sort(key=lambda r:r.get(key) if r.get(key) is not None else -math.inf,reverse=True)
+        self._filter_generation=self.__dict__.get('_filter_generation',0)+1
+        gen=self._filter_generation
+        sort=self.sort.get() if self.sheet.order or self.sort.get()!='Cabeçalho' else 'Lucro lote'
+        params=(norm_text(self.search.get()),self.kind.get(),self.cat.get(),self.result_filter.get(),sort,
+                self.enchant_filter.get(),self.depth_filter.get(),self.group_filter,self.quality_filter.get(),
+                self.top_only.get(),self.unique_routes.get())
+        request=(gen,self.rows,MarketView(self.names,self.__dict__.get('last_prices',{}),self.previous),
+                 params,dict(self.sheet.rules),self.sheet.order,keep_page)
+        if self.__dict__.get('_filter_cancel',None) is not None:self._filter_cancel.set()
+        if len(self.rows)<3000 and not self.__dict__.get('_filter_running',False):
+            self._filter_request=None
+            self.apply_market_filter(gen,keep_page,request[2].filter(request[1],params,request[4],request[5]))
+        else:
+            # Single worker, latest request wins; typing and frequent data refreshes
+            # cannot create a backlog or replace a newer filter result.
+            self._filter_request=request
+            self.sheet_status.set('Filtrando operações em segundo plano…')
+            self.start_market_filter()
+
+    def start_market_filter(self):
+        if self.__dict__.get('_filter_running',False) or self.__dict__.get('_filter_request',None) is None:return
+        gen,rows,view,params,rules,order,keep_page=self._filter_request
+        self._filter_request=None;self._filter_running=True
+        cancel=self._filter_cancel=threading.Event()
+        def work():
+            try:result=view.filter(rows,params,rules,order,cancel);error=None
+            except Exception as exc:result=None;error=str(exc)
+            self.messages.put(('market_filter',(gen,keep_page,result,error)))
+        threading.Thread(target=work,daemon=True).start()
+
+    def apply_market_filter(self,gen,keep_page,result):
+        if gen!=self._filter_generation or result is None:return
+        self.sheet_rows,rows,observed=result
+        self._display_rows_owner=id(self.rows)
         titles={key:title for key,title,_ in self.all_cols}
         names=[titles[k] for k in self.sheet.rules]
         parts=[]
@@ -3890,9 +4118,9 @@ class App(tk.Tk):
             if self.sort.get()!='Cabeçalho':self.sort.set('Cabeçalho')
         elif self.sort.get()=='Cabeçalho':self.sort.set('Lucro lote')
         self.sheet_status.set('   |   '.join(parts) or 'Clique no título para filtrar ou ordenar. O fundo verde indica filtro ativo.')
-        self.clear_sheet_button.configure(state='normal' if parts or top_only or self.unique_routes.get() else 'disabled')
+        self.clear_sheet_button.configure(state='normal' if parts or self.top_only.get() or self.unique_routes.get() else 'disabled')
         offset=self.table.yview()[0] if keep_page else 0;self.filtered=rows;self.page_index=min(self.page_index,self.page_count()-1) if keep_page else 0;self.render_page();self.table.yview_moveto(offset)
-        if not self.running:self.status.set(f"{len(rows):,} resultados filtrados • {sum(r.get('depth_report') is not None for r in rows)} com ofertas observadas • Demais resultados são estimativas ou sem dados.".replace(',','.'))
+        if not self.running:self.status.set(f"{len(rows):,} resultados filtrados • {observed} com ofertas observadas • Demais resultados são estimativas ou sem dados.".replace(',','.'))
     def cell_at(self,event):
         i=int(self.table.canvasy(event.y)//self.row_h);x=self.table.canvasx(event.x);left=0
         if not 0<=i<len(self.visible):return None,None,0,0
@@ -3900,7 +4128,13 @@ class App(tk.Tk):
             if left<=x<left+width:return i,key,left,width
             left+=width
         return i,None,0,0
+    def market_rows_current(self):
+        if self.__dict__.get('_display_rows_owner',id(self.rows))!=id(self.rows):
+            self.status.set('Novos resultados recebidos; aguarde o filtro para abrir ou editar a operação.')
+            return False
+        return True
     def click_cell(self,event):
+        if not self.market_rows_current():return 'break'
         i,key,left,width=self.cell_at(event)
         if i is None:return
         self.cancel_quantity();self.select_row(event)
@@ -3908,10 +4142,12 @@ class App(tk.Tk):
         if key in ('demand','rating','safe','active_days','trend','turnover','capital','cost','price','raw_quote','raw_age','raw_source','age','reference','profit','total','roi','focus','spf','volume','depth','delta'):
             self.open_detail(self.visible[i],key);return 'break'
     def detail(self,event):
+        if not self.market_rows_current():return 'break'
         i,key,_,_=self.cell_at(event)
         if i is not None and key!='qty':self.open_detail(self.visible[i],key)
         return 'break'
     def selected_detail(self):
+        if not self.market_rows_current():return
         i=self.selected_index
         if i is not None and 0<=i<len(self.visible):self.open_detail(self.visible[i])
         else:messagebox.showinfo('Detalhes','Selecione uma operação na tabela.')
@@ -4086,10 +4322,31 @@ class App(tk.Tk):
                 if v.get('excluded'):lines.append(v['excluded']+' — não usado no lucro.')
             if len(lines)==1:lines.append('Nenhum registro real disponível nesta cidade para a qualidade selecionada.')
             selected.configure(text='\n'.join(lines))
+        city_jobs=queue.Queue();city_seq=[0];city_busy=[False];city_pending=[None]
+        def start_city():
+            if city_busy[0] or city_pending[0] is None:return
+            seq,uid,quality,latest=city_pending[0];city_pending[0]=None;city_busy[0]=True
+            def work():
+                try:city_jobs.put((seq,city_comparison(cfg,uid,quality,latest),None))
+                except Exception as ex:city_jobs.put((seq,None,str(ex)))
+            threading.Thread(target=work,daemon=True).start()
+            self.after(80,poll_city)
+        def poll_city():
+            if not ct.winfo_exists():return
+            try:seq,values,error=city_jobs.get_nowait()
+            except queue.Empty:self.after(80,poll_city);return
+            city_busy[0]=False
+            if seq==city_seq[0]:
+                if error:selected.configure(text='Não foi possível ler o banco local: '+error[:140])
+                else:paint_city(values)
+            start_city()
         def update_city(event=None):
-            prior=ct.selection();ct.clear_rows();citydata.clear()
-            try:citydata.update(city_comparison(cfg,current_uid(),qualities.index(qualv.get())+1,getattr(self,'last_prices',{})))
-            except Exception as ex:selected.configure(text='Não foi possível ler o banco local: '+str(ex));return
+            city_seq[0]+=1
+            city_pending[0]=(city_seq[0],current_uid(),qualities.index(qualv.get())+1,getattr(self,'last_prices',{}))
+            selected.configure(text='Consultando preços locais em segundo plano…')
+            start_city()
+        def paint_city(values):
+            prior=ct.selection();ct.clear_rows();citydata.clear();citydata.update(values)
             def val(d):return money(d.get('price'),2 if d.get('price') and d['price']%1 else 0)
             def age(d):return (quote_age(d.get('stamp'))+(' • vencida' if d.get('active') is False else '')) if d else '—'
             for i,c in enumerate(CITIES):
@@ -4131,9 +4388,10 @@ class App(tk.Tk):
         def tab_change(event=None):
             self.detail_tab_label=tabs.tab(tabs.select(),'text')
             if self.detail_tab_label=='Preços por cidade' and not loaded[0]:loaded[0]=True;update_city()
+            if self.detail_tab_label=='Compras realizadas':self.auto_purchase_refresh(True)
         tabs.bind('<<NotebookTabChanged>>',tab_change);tab_change();self.show_page('Detalhes')
     def close_detail(self):
-        with self.capture.lock:self.capture.actions.track(None,{})
+        self.capture.request_tracking(None,{})
         self.auto_session=None;self.auto_key=None;self.auto_purchase_tree=None
         self.show_page('Mercado');self.details_page.pack_forget();self.details_button.pack_forget();self.pages.pop('Detalhes',None);self.navbuttons.pop('Detalhes',None);self.detail_row=None
 if __name__=='__main__':

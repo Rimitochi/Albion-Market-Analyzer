@@ -126,6 +126,12 @@ class HistoryTests(unittest.TestCase):
                 h.save_trade(db,'west','Anúncio',item,1,'Martlock',3,350*money,fee=2.5)
             app.show_page('Histórico')
             panel=app.ledger
+            def settle():
+                end=time.monotonic()+5
+                while panel._refresh_busy and time.monotonic()<end:
+                    app.update();time.sleep(.02)
+                self.assertFalse(panel._refresh_busy)
+            settle()
             t=panel.tables['Compra']
             self.assertEqual(len(t.get_children()),1)
             t.selection_set(t.get_children()[0])
@@ -135,5 +141,5 @@ class HistoryTests(unittest.TestCase):
             panel.form('Venda')
             panel.refresh()
             app.show_page('Mercado')
-            app.show_page('Histórico')
+            app.show_page('Histórico');settle()
             self.assertEqual(len(panel.tables['Venda'].get_children()),1)

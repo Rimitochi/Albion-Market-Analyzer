@@ -156,3 +156,27 @@ estado em vez de travar a interface esperando um bloqueio. A inicialização
 do esquema SQLite é reutilizada por arquivo, sem apagar ou migrar dados
 desnecessariamente. A pesquisa Avalon também agrupa digitações e usa a lista
 de arquivos da biblioteca local.
+
+## Atualização e navegação responsivas
+
+A atualização completa continua consultando as mesmas fontes e todas as
+qualidades, com as mesmas regras de lucro, risco, foco, liquidez e profundidade.
+A lista anterior permanece disponível durante a consulta. Depois de reunir as
+fontes, o AMA calcula uma prévia única, em vez de repetir toda a análise AODP;
+apenas as linhas selecionadas para validação são copiadas e alteradas. Os
+filtros extensos e as listas de valores das colunas são preparados em segundo
+plano, com a solicitação mais recente tendo prioridade. As listas grandes de
+valores têm páginas de 500 opções, mas a seleção e a busca abrangem todos os
+valores. A consulta de detalhes e o histórico de transações não esperam as
+escritas do SQLite na interface.
+
+A captura mantém as interfaces Npcap abertas durante a sessão, sem recriá-las
+a cada segundo. Leituras SQLite usam WAL sem o bloqueio global de escrita;
+arquivamento em lotes curtos preserva todas as observações. O recálculo local
+considera somente produtos afetados e toda sua cadeia de insumos. Quando o AMA
+está minimizado ou em outra aba, o recálculo de mercado aguarda o retorno ao
+Mercado/Detalhes; preços, baús e compras continuam sendo capturados.
+
+Em **Diagnóstico > Verificar novamente**, consulte o maior atraso observado
+na interface, o atraso durante a última atualização e a quantidade de
+operações em memória. São medidas locais, não dados enviados pela rede.

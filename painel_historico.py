@@ -74,6 +74,8 @@ class History:
         self.tables={}
         self.byid={}
         self.details={}
+        self._refresh_busy=False;self._refresh_pending=False;self._refresh_generation=0
+        self._refresh_queue=queue.Queue();self._select_after=None
         for kind,label in [('Compra','Compras'),('Venda','Vendas')]:
             tab=ttk.Frame(self.tabs,padding=8)
             self.tabs.add(tab,text=label)
@@ -151,38 +153,68 @@ class History:
         self.form('Venda',seed=r,fill=True)
 
     def refresh(self):
-        server=self.app.cfg['servidor']
-        with self.api.db_session() as db:data=h.rows(db,server)
+        self._refresh_generation+=1
+        self._refresh_pending=True
+        self._start_refresh()
+
+    def _start_refresh(self):
+        if self._refresh_busy or not self._refresh_pending:return
+        self._refresh_pending=False;self._refresh_busy=True
+        gen=self._refresh_generation;server=self.app.cfg['servidor'];names=self.app.names
+        api=self.api
+        def work():
+            try:
+                with api.db_session() as db:data=h.rows(db,server)
+                income=cost=missing=0;tables={'Compra':[],'Venda':[]}
+                for r in data:
+                    kind='Compra' if r['kind']=='Compra' else 'Venda'
+                    a=h.amounts(r);cash=a['cash'] if a else None
+                    if cash is None:missing+=1
+                    else:income+=max(0,cash);cost+=max(0,-cash)
+                    label=r['method']
+                    if r['kind']=='Anúncio':label=f"Anúncio • restam {r['remaining']}" if r['remaining'] else 'Anúncio concluído'
+                    if r['parent']:label=f"Venda do anúncio #{r['parent']}"
+                    cells=(datetime.fromtimestamp(r['seen']).strftime('%d/%m/%Y %H:%M:%S'),
+                        api.display_name(r['uid'],names),api.money(r['qty']),fmt(r['raw']),
+                        fmt(-cash if kind=='Compra' and cash is not None else cash),
+                        api.CITY_LABEL.get(r['city'],r['city']),label,api.QUALITY_LABELS.get(r['quality']),
+                        fmt(a['tax']+a['fee'] if a else None),fmt(a['interest'] if a else None),
+                        fmt(r['other']),r['origin'],r['id'])
+                    tables[kind].append((str(r['id']),cells,('odd' if r['id']%2 else 'even',)))
+                summary=f"{server.upper()}  •  Todas as operações  |  Entradas líquidas {fmt(income)}  |  Saídas {fmt(cost)}  |  Saldo {fmt(income-cost)}"+(f"  •  Parcial, {missing} sem preço" if missing else '')
+                self._refresh_queue.put((gen,server,data,tables,summary,None))
+            except Exception as exc:self._refresh_queue.put((gen,server,[],{},'',str(exc)))
+        threading.Thread(target=work,daemon=True).start()
+        self.app.after(60,self._poll_refresh)
+
+    def _poll_refresh(self):
+        try:gen,server,data,tables,summary,error=self._refresh_queue.get_nowait()
+        except queue.Empty:self.app.after(60,self._poll_refresh);return
+        if gen!=self._refresh_generation or server!=self.app.cfg['servidor'] or error:
+            self._refresh_busy=False
+            if error and gen==self._refresh_generation:self.summary.set('Histórico temporariamente indisponível: '+error)
+            self._start_refresh();return
+        selected={kind:t.selection() for kind,t in self.tables.items()}
         self.byid={str(r['id']):r for r in data}
-        income=cost=missing=0
-        for kind,t in self.tables.items():
-            sel=t.selection()
-            t.clear_rows()
-            for r in data:
-                if (kind=='Compra')!=(r['kind']=='Compra'):continue
-                a=h.amounts(r)
-                cash=a['cash'] if a else None
-                if cash is None:missing+=1
-                else:
-                    income+=max(0,cash)
-                    cost+=max(0,-cash)
-                label=r['method']
-                if r['kind']=='Anúncio':
-                    label=f"Anúncio • restam {r['remaining']}" if r['remaining'] else 'Anúncio concluído'
-                if r['parent']:label=f"Venda do anúncio #{r['parent']}"
-                t.insert('','end',iid=str(r['id']),values=(
-                    datetime.fromtimestamp(r['seen']).strftime('%d/%m/%Y %H:%M:%S'),
-                    self.item(r['uid']),self.api.money(r['qty']),fmt(r['raw']),
-                    fmt(-cash if kind=='Compra' and cash is not None else cash),
-                    self.api.CITY_LABEL.get(r['city'],r['city']),label,self.api.QUALITY_LABELS.get(r['quality']),
-                    fmt(a['tax']+a['fee'] if a else None),fmt(a['interest'] if a else None),
-                    fmt(r['other']),r['origin'],r['id']),tags=('odd' if r['id']%2 else 'even',))
-            t.refilter()
-            available=set(t.get_children())
-            t.selection_set(*[i for i in sel if i in available])
-            self.describe(kind)
-        self.summary.set(f"{server.upper()}  •  Todas as operações  |  Entradas líquidas {fmt(income)}  |  Saídas {fmt(cost)}  |  Saldo {fmt(income-cost)}"+
-                         (f"  •  Parcial, {missing} sem preço" if missing else ''))
+        for tree in self.tables.values():tree.begin_batch();tree.clear_rows()
+        rows=[(kind,*row) for kind,entries in tables.items() for row in entries]
+        def paint(pos=0):
+            # Large histories are inserted in chunks, so scrolling and closing
+            # the window still work while the remaining records are loaded.
+            for kind,ident,cells,tags in rows[pos:pos+150]:
+                self.tables[kind].insert('','end',iid=ident,values=cells,tags=tags)
+            if pos+150<len(rows):
+                self.app.after(1,lambda:paint(pos+150));return
+            for kind,tree in self.tables.items():
+                tree.end_batch()
+                available=set(tree.get_children())
+                if self._select_after and self._select_after[0]==kind and self._select_after[1] in available:
+                    ident=self._select_after[1];tree.selection_set(ident);tree.see(ident);self._select_after=None
+                else:tree.selection_set(*[i for i in selected[kind] if i in available])
+                self.describe(kind)
+            self.summary.set(summary)
+            self._refresh_busy=False;self._start_refresh()
+        paint()
 
     def describe(self,kind):
         selected=[self.byid[i] for i in self.tables[kind].selection() if i in self.byid]
@@ -275,6 +307,7 @@ class History:
             win.destroy()
             self.app.auto_trade_signature=None
             self.tabs.select(0 if kind=='Compra' else 1)
+            self._select_after=('Compra' if kind=='Compra' else 'Venda',str(ident))
             self.app.show_page('Histórico')
             tree=self.tables['Compra' if kind=='Compra' else 'Venda']
             if str(ident) in tree.get_children():

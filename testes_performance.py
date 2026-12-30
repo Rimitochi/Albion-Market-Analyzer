@@ -2,9 +2,14 @@
 import os
 import sys
 import tempfile
+import time
+import threading
+import copy
+import json
+from datetime import datetime,timezone
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import patch,Mock
 import main as m
 from viewport import row_range, columns_in_view
 from testes_demanda import trade_data
@@ -49,6 +54,107 @@ class Performance(unittest.TestCase):
             current, touched=m.live_merge(m.DEFAULT,old,set(),check_expiry=False)
             self.assertIs(current,old);self.assertFalse(touched)
             query.assert_not_called();attach.assert_not_called()
+
+    def test_partial_analysis_same_profit_and_transitive_inputs(self):
+        cfg,p,_=trade_data()
+        cfg=dict(cfg,cidades_producao=['Martlock'])
+        stamp=datetime.now(timezone.utc).isoformat()
+        def recipe(uid,cat,mat,ref=False):
+            return dict(id=uid,recipe=0,cat=cat,out=1,mats=mat,fixed={},focus=10,ref=ref,value=50,silver=0)
+        recipes={'T4_BAG':[recipe('T4_BAG','bags',{'T4_CLOTH':2})],
+                 'T4_CLOTH':[recipe('T4_CLOTH','CLOTH',{'T4_FIBER':2},True)],
+                 'T4_FIBER':[dict(market_only=True,cat='other',ref=False)]}
+        recipes.update({f'T4_TEST_{i}':[dict(market_only=True,cat='other')] for i in range(50)})
+        for uid,price in [('T4_CLOTH',20),('T4_FIBER',5)]:
+            p[uid,'Lymhurst']=dict(sell_price_min=price,sell_price_min_date=stamp,reference=price)
+        for uid in recipes:
+            if uid.startswith('T4_TEST'):p[uid,'Lymhurst']=dict(sell_price_min=3,reference=3,sell_price_min_date=stamp)
+        p['T4_BAG','Martlock']['quality_quotes']={'2':dict(buy_price_max=200,buy_price_max_date=stamp,reference=200)}
+        p['T4_BAG','Lymhurst']['quality_quotes']={'2':dict(sell_price_min=100,sell_price_min_date=stamp,reference=100)}
+        full=m.analyze(cfg,recipes,p,{})
+        with patch.object(m,'PriceGuard',wraps=m.PriceGuard) as guard:
+            part=m.analyze(cfg,recipes,p,{},targets=['T4_BAG'])
+        self.assertEqual(part,[r for r in full if r['uid']=='T4_BAG'])
+        self.assertTrue(any(r['op'].startswith('Refinar + craft') for r in part))
+        used=guard.call_args_list[0].args[0]
+        self.assertEqual({uid for uid,city in used},{'T4_BAG','T4_CLOTH','T4_FIBER'})
+
+    def test_depth_preview_is_immutable(self):
+        cfg,p,preview=trade_data();before=copy.deepcopy(preview)
+        book=m.OrderBooks();book['T4_BAG','Lymhurst']={'sell':[(100,200,'Lymhurst')],'buy':[]}
+        book['T4_BAG','Martlock']={'sell':[(145,200,'Martlock')],'buy':[(140,80,'Martlock')]}
+        actual=list(preview);expected=copy.deepcopy(preview)
+        m.automatic_depth(cfg,actual,p,fetch=lambda *_:book,copy_selected=True)
+        m.automatic_depth(cfg,expected,p,fetch=lambda *_:book)
+        self.assertEqual(preview,before)
+        self.assertEqual(actual,expected)
+
+    def test_sqlite_read_does_not_wait_write_mutex(self):
+        with tempfile.TemporaryDirectory() as d, patch.object(m,'CACHE_DB',Path(d)/'db'):
+            with m.db_session() as db:db.execute('SELECT 1')
+            done=threading.Event();results=[]
+            def read():
+                results.append(m.archive_quotes(m.DEFAULT,{'T4_BAG'},{}))
+                results.append(m.local_price_records(m.DEFAULT,{'T4_BAG'}))
+                done.set()
+            with m._CACHE_LOCK:
+                t=threading.Thread(target=read);t.start()
+                self.assertTrue(done.wait(2))
+            t.join(2)
+            self.assertEqual(results,[{},{}])
+
+    def test_tracking_queue_and_first_purchase_transaction(self):
+        c=m.IntegratedCapture();meta=(time.time(),json.dumps({'key':'trade'}))
+        with c.lock:
+            c.request_tracking('a',{'T4_BAG':1},'west',meta)
+            self.assertIsNone(c.actions.session)
+        c.ui_snapshot('west')
+        self.assertEqual(c.actions.session,'a')
+        self.assertEqual(c.actions.session_meta,meta)
+        with tempfile.TemporaryDirectory() as d, patch.object(m,'CACHE_DB',Path(d)/'db'):
+            m.ama_store_purchase('a','one',('west','Martlock'),'T4_BAG',1,2,20000,'1',time.time(),session_meta=meta)
+            with m.db_session() as db:
+                self.assertEqual(db.execute('SELECT operation FROM ama_auto_sessions WHERE session=?',('a',)).fetchone(),(meta[1],))
+                self.assertEqual(len(m.hist.rows(db,'west')),1)
+
+    def test_large_filter_model_and_cancel(self):
+        from testes_filtros import sample
+        from filtros import Rule
+        rows=[sample(i) for i in range(10000)]
+        view=m.MarketView({'T4_BAG':'Bolsa'},{},{})
+        params=('bolsa','Todas','Todas','Todos','Lucro lote','Todos','Todas',None,'Todas',False,False)
+        base,result,_=view.filter(rows,params,{'total':Rule(None,1000000,2000000)},('qty',True))
+        self.assertEqual(len(base),10000)
+        self.assertEqual((len(result),result[0]['qty'],result[-1]['qty']),(1001,2000,1000))
+        flag=threading.Event();flag.set()
+        self.assertIsNone(view.filter(rows,params,{},None,flag))
+
+    @unittest.skipUnless(sys.platform=='win32' or os.getenv('DISPLAY'),'Interface Tk')
+    def test_large_filter_latest_request_does_not_block_tk(self):
+        from testes_filtros import sample
+        with tempfile.TemporaryDirectory() as d,patch.multiple(m,ROOT=Path(d),CONFIG=Path(d)/'config.json',CACHE_DB=Path(d)/'db'),patch.object(m.App,'request_tree_icon'),patch.object(m.App,'request_icon'),patch.object(m.IntegratedCapture,'start'),patch.object(m.App,'restore_snapshot'):
+            app=m.App();entered=threading.Event();release=threading.Event()
+            original=m.MarketView.filter
+            def delayed(view,*args,**kw):
+                entered.set();release.wait(3)
+                return original(view,*args,**kw)
+            try:
+                app.rows=[sample(i) for i in range(6000)]
+                with patch.object(m.MarketView,'filter',delayed):
+                    app.refresh()
+                    self.assertTrue(entered.wait(2))
+                    self.assertTrue(app._filter_running)
+                    pulses=[];app.after(1,lambda:pulses.append(1))
+                    app.search.set('naoexiste');app.refresh()
+                    time.sleep(.015);app.update()
+                    self.assertTrue(pulses)
+                    release.set()
+                    end=time.monotonic()+6
+                    while app._filter_running and time.monotonic()<end:
+                        app.update();time.sleep(.02)
+                    self.assertFalse(app._filter_running)
+                    self.assertEqual(app.filtered,[])
+            finally:release.set();app.close()
 
     @unittest.skipUnless(sys.platform=='win32' or os.getenv('DISPLAY'),'Interface Tk')
     def test_nav_and_canvas_small_window(self):
