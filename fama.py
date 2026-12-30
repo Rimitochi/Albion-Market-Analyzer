@@ -38,7 +38,8 @@ def lookup(data, path):
     for key in path:
         if not isinstance(data, dict):
             return None
-        data = data.get(key, next((v for k,v in data.items() if isinstance(k,str) and k.casefold()==key.casefold()), None))
+        if key in data:data=data[key]
+        else:data=next((v for k,v in data.items() if isinstance(k,str) and k.casefold()==key.casefold()),None)
     return data
 
 
@@ -87,6 +88,13 @@ def profile_snapshot(payload, expected_id):
             for path in paths:
                 val=nonnegative(lookup(stats,path))
                 if val is not None:values[key]=val;break
+    for key, aliases in {"pve":("PvEFame","PveFame"),"gathering":("GatheringFame",),
+                         "crafting":("CraftingFame",),"fishing":("FishingFame",),"farming":("FarmingFame",)}.items():
+        if values[key] is None:
+            for alias in aliases:
+                found=nonnegative(lookup(stats,(alias,)))
+                if found is None:found=nonnegative(lookup(payload,(alias,)))
+                if found is not None:values[key]=found;break
     if all(v is None for v in values.values()):
         raise ValueError("A API não retornou contadores de fama utilizáveis.")
     return {"id": expected_id, "name": name, "values": values,
@@ -191,6 +199,8 @@ def observe(session, snapshot, now=None):
         new["stamp"] = stamp
     new["samples"] += 1
     parts = []
+    if stamp is not None and stamp==prev_stamp and new["latest"]==session["latest"]:
+        parts.append("Perfil ainda não atualizado pela API")
     if missing:
         parts.append(f"{missing} campo(s) ausente(s)")
     if ignored:
@@ -339,9 +349,9 @@ class FameStore:
             db.execute("CREATE TABLE IF NOT EXISTS fame_sessions "
                        "(id TEXT PRIMARY KEY, started REAL NOT NULL, payload TEXT NOT NULL)")
 
-    def save(self, session):
+    def save(self, session, timeout=3):
         raw = json.dumps(session, ensure_ascii=False, allow_nan=False)
-        with closing(sqlite3.connect(self.path, timeout=3)) as db, db:
+        with closing(sqlite3.connect(self.path, timeout=timeout)) as db, db:
             db.execute("INSERT INTO fame_sessions VALUES(?,?,?) "
                        "ON CONFLICT(id) DO UPDATE SET payload=excluded.payload",
                        (session["id"], session["start"], raw))

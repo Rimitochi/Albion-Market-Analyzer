@@ -2,8 +2,9 @@
 from collections import deque
 from dataclasses import dataclass
 import re
+import time
 from math import ceil
-from PIL import Image, ImageOps, ImageDraw, ImageChops
+from PIL import Image, ImageOps, ImageDraw, ImageChops, ImageStat
 import avalon as av
 
 # Retângulos relativos à área do cliente, não à resolução do monitor.
@@ -179,6 +180,49 @@ def title_support(text,records,header=False):
             return ranked[0][1]
     return None
 
+def map_signature(image,box=None):
+    # Ignore the game world outside the diamond. Same stable map interior
+    # should remain nearly identical while opening/closing animations differ.
+    im=image.crop(box) if box is not None else image
+    w,h=im.size
+    im=im.crop((round(w*.29),round(h*.27),round(w*.71),round(h*.73)))
+    return im.convert("RGB").resize((48,36),Image.Resampling.BILINEAR).tobytes()
+
+def map_signature_distance(a,b):
+    if len(a)!=len(b) or not a:return 255.
+    return sum(abs(x-y) for x,y in zip(a,b))/len(a)
+
+def stable_bounds(a,b,image_size):
+    if a is None or b is None:return False
+    w,h=image_size
+    return all(abs(x-y)<=max(5,.012*d) for x,y,d in zip(a,b,(w,h,w,h)))
+
+def capture_stable_map(grab,cancel=None,clock=time.monotonic,sleep=time.sleep,timeout=1.8):
+    """Wait after the N press, then require two stable large-map frames.
+    A close, a second N press, changed window or an animation never produces
+    a saved frame. First image is used only to corroborate the map's name.
+    """
+    start=clock()
+    before=grab()
+    previous=None
+    sleep(.48)
+    while clock()-start<=timeout:
+        if cancel is not None and cancel.is_set():return None,None
+        frame=grab()
+        if frame.size!=before.size:return None,None
+        box=visible_map_bounds(frame)
+        if box is not None:
+            sig=map_signature(frame,box)
+            if previous and stable_bounds(previous[0],box,frame.size) and map_signature_distance(previous[1],sig)<=5.5:
+                # Two full frames separated by a delay. On close, the final
+                # frame no longer contains the complete border.
+                if cancel is not None and cancel.is_set():return None,None
+                return frame,before
+            previous=(box,sig)
+        else:previous=None
+        sleep(.20)
+    return None,None
+
 @dataclass
 class MapReading:
     image: object
@@ -203,7 +247,14 @@ def read_map(image,records,read,calibration=None,before=None):
         names=name_candidates(txt,records)
         if len(names)==1:
             exact.update(names)
-            if len(exact)==1 and i<2:return MapReading(cropped,next(iter(exact)),'','Nome confirmado abaixo do minimapa.')
+            if len(exact)==1 and i<2:
+                # The HUD is the primary identifier; a conflicting complete
+                # header name is never silently ignored.
+                key=next(iter(exact))
+                upper=try_read(enhance_title(crop_rel(image,(.205,.012,.388,.079)),0))
+                other=title_exact(upper,records)
+                if other and other!=key:return MapReading(cropped,None,records[key]['name'],'Nome do minimapa diverge do cabeçalho; revisar.')
+                return MapReading(cropped,key,'','Nome confirmado abaixo do minimapa.')
         elif len(names)>1:
             continue
     # Cabeçalho superior pode estar parcialmente cortado; nunca usar aproximação
@@ -266,18 +317,48 @@ def tooltip_regions(image,cursor):
         rects=[(l,max(t,round(h*.10)),r,b) for l,t,r,b in rects]
     return [image.crop(b) for b in rects if b[2]>b[0] and b[3]>b[1]]
 
-def read_portal(image,cursor,records,read,current=None):
-    # Read current map independently so a wide tooltip crop cannot mistake
-    # the minimap label for a destination.
-    if cursor[0]>image.width*.65 and cursor[1]>image.height*.65:
-        try:current=title_exact(read(enhance_title(crop_rel(image,TITLE_REGIONS[0]))),records)
-        except RuntimeError:current=None
-    # First try the tighter cursor crop, then the full tooltip region.
+@dataclass(frozen=True)
+class PortalReading:
+    key: str|None
+    name: str
+
+def portal_details(text,records,current=None):
+    from avalon_auto import plausible_unknown
+    lines=str(text or '').splitlines()
+    names={};marked=set()
+    for i,line in enumerate(lines):
+        if not PORTAL_WORDS.search(line):continue
+        region='\n'.join(lines[i:i+3])
+        marked.update(name_candidates(region,records))
+        name=plausible_unknown(region,records)
+        if name and av.name_key(name)!=current:names[av.name_key(name)]=name
+    if current:marked.discard(current)
+    if len(marked)==1 and not names:
+        key=next(iter(marked));return PortalReading(key,records[key]['name'])
+    if len(names)==1 and not marked:return PortalReading(None,next(iter(names.values())))
+    if marked or names:return None
+    key=portal_key(text,records,current)
+    if key:return PortalReading(key,records[key]['name'])
+    return None
+
+def read_portal_details(image,cursor,records,read,current=None):
+    # The HUD is already excluded from the tooltip crops; use its current
+    # name only when needed to avoid delaying the first compact-region OCR.
+    near_hud=cursor[0]>image.width*.65 and cursor[1]>image.height*.65
     for roi in reversed(tooltip_regions(image,cursor)):
         text=read(roi)
-        key=portal_key(text,records,current)
-        if key:return key
+        result=portal_details(text,records,current)
+        if result:
+            if near_hud and result.key and not PORTAL_WORDS.search(text):
+                try:current=title_exact(read(enhance_title(crop_rel(image,TITLE_REGIONS[0]))),records)
+                except RuntimeError:pass
+                if result.key==current:continue
+            return result
     return None
+
+def read_portal(image,cursor,records,read,current=None):
+    result=read_portal_details(image,cursor,records,read,current)
+    return result.key if result else None
 
 def screenshot_name(image,records,read,calibration=None):
     """Suggest the exact visible map name below the minimap; never guess."""

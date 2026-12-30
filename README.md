@@ -77,11 +77,9 @@ o jogo. O AMA não garante que ferramentas de terceiros sejam aprovadas.
   conhecidos com baús azuis. Clique no cabeçalho Azuis para ordenar.
 - A opção **Consultar portal ao parar/clicar** consulta somente o texto visível
   perto do cursor quando o Albion está em primeiro plano. Aguardamos cerca
-  de 550 ms de repouso do mouse e usamos OCR local com correspondência exata;
+  de 350 ms de repouso do mouse (até três tentativas espaçadas, apenas se o nome não for reconhecido) e usamos OCR local com correspondência exata;
   o mapa anterior permanece aberto se o nome não for identificado. O resultado
-  aparece na janela externa já aberta. Se houver apenas um monitor, **Prévia
-  flutuante** mostra por seis segundos uma pequena janela não ativável, quando
-  o modo de vídeo permitir. O AMA não envia teclas, move o mouse ou registra
+  aparece na janela externa já aberta. **Prévia flutuante** mostra uma janela não ativável enquanto o cursor permanece no portal, quando o modo de vídeo permitir. Prints locais e referências offline têm prioridade; a prévia avisa sobre carregamento, ausência de mapa registrado ou falha da biblioteca. Resultados atrasados de um portal anterior são descartados. O AMA não envia teclas, move o mouse ou registra
   ligações entre regiões.
 - **Baixar biblioteca (400)** consulta as imagens públicas do Avalon Atlas na
   versão fixa indicada acima e armazena os originais WebP no cache privado
@@ -95,10 +93,9 @@ o jogo. O AMA não garante que ferramentas de terceiros sejam aprovadas.
   minimapa (e corrobora com o cabeçalho quando necessário) e guarda somente
   o recorte do mapa na resolução original. Pressionar N para fechar o mapa
   não salva a tela normal. A calibração manual é opcional para HUDs diferentes.
-  Imagens de maior resolução útil são preservadas; data e contagem de capturas
-  continuam registradas.
+  O primeiro print válido é preservado, inclusive data e contagem. Duas leituras do mapa aberto devem concordar antes da captura; pressionar N de novo invalida uma captura anterior pendente. Somente a revisão manual permite substituir um print existente com confirmação.
 - Nomes novos concordantes nas duas regiões entram no acervo; quando a leitura
-  é incerta ou falha, o recorte fica salvo localmente em **Revisar prints**
+  é incerta ou falha, o recorte fica salvo localmente em **Revisar prints**, sem duplicar capturas equivalentes
   para evitar associar uma imagem ao mapa errado. A prévia centraliza as
   imagens no fundo do programa, corta faixas cinzas e deixa transparente o exterior
   da moldura identificada, sem alterar arquivos originais. O visualizador flutuante
@@ -114,8 +111,7 @@ o jogo. O AMA não garante que ferramentas de terceiros sejam aprovadas.
 
 ## Fama • sessões
 
-Abra **Fama • sessões** na barra lateral. Escolha o nome exato do personagem,
-o servidor (por padrão o do mercado), a categoria principal e um rótulo livre
+Abra **Fama • sessões** na barra lateral. No modo API, escolha o nome exato do personagem; na leitura de tela ele é opcional. Escolha o servidor (por padrão o do mercado), a categoria principal e um rótulo livre
 para a atividade (Avalon, masmorra, mundo aberto, etc.).
 
 - **API pública:** ao iniciar, o AMA consulta o perfil público Gameinfo do
@@ -130,9 +126,7 @@ para a atividade (Avalon, masmorra, mundo aberto, etc.).
   Confira a atualização informada pelo perfil, aguarde e consulte antes de
   encerrar. Campos ausentes e contadores que diminuem nunca geram ganhos.
   Sessões API não são uma medição em tempo real nem de créditos de combate.
-- **Tela (experimental, Windows):** captura visual do Albion em primeiro plano,
-  em segundo plano com OCR local. Reconhece avisos explícitos de fama e tenta
-  identificar o ícone vermelho entre o sinal + e o valor principal. Não soma
+- **Tela (ao vivo, Windows; experimental):** modo padrão. Captura visual do Albion em primeiro plano, com dois trabalhadores e fila limitada. O ícone vermelho orienta a leitura do recorte numérico; o OCR do Windows é local, com Tesseract como alternativa quando instalado. **Testar leitura (15 s)** mostra os valores identificados e contadores de diagnóstico, sem registrar no histórico. Não soma
   valores de bônus em parênteses nem números sem vínculo. Selecione a atividade
   atual (Combate/up ou Coleta) para avisos com ícone sem categoria; o ícone
   sozinho não distingue a atividade. Pode perder avisos rápidos ou com OCR
@@ -216,3 +210,8 @@ de sucesso; mensagens não decodificadas não geram compras presumidas.
 - **Recalcular ao vivo (opcional)** vem desligado nesta revisão. Preços, compras e baús continuam sendo capturados e armazenados normalmente; Atualizar preços usa esses dados. Quando ativado, o recálculo fica limitado para não disputar processamento com a atualização e os filtros.
 - Captura com o ciclo limitado da Auto 18, comandos de captura e consultas ao histórico sem bloquear o Tk. As comparações de baú são renderizadas somente quando a aba está aberta.
 - Falhas na fila principal não interrompem os próximos eventos. Consulte Diagnóstico para verificar atrasos e erros de interface. Nenhuma tabela de compras, vendas, preços, mapas ou fama é removida.
+
+### Captura de cidade, baú e compras
+
+- A captura mantém os sockets UDP 5056 abertos durante as consultas, com reconexão automática e tolerância a adaptadores indisponíveis. A gravação de observações de preços tem fila limitada independente, para não bloquear a recepção de eventos. O diagnóstico mostra interfaces ativas, falhas, fila e descartes.
+- A cidade ainda exige identificação exata pelo jogo ou confirmação manual. Compras e baús sem cidade confirmada não são atribuídos a uma cidade presumida. Se não houver reconhecimento, atravesse uma região e reabra o baú; consulte Diagnóstico para comparar os contadores.

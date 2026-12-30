@@ -3,33 +3,41 @@ from dataclasses import dataclass
 from pathlib import Path
 from math import isfinite
 import json
+import base64
 import re
 from uuid import uuid4
 import avalon as av
 
 class HoverGate:
-    """Dois exames por parada (tooltip pode demorar). Cliques solicitam novo exame."""
+    """Consultas limitadas por parada, com novas tentativas apenas se não resolvido."""
     def __init__(self):
         self.reset()
     def reset(self):
         self.window=None; self.anchor=None; self.since=0.; self.tries=0
-        self.last_click=False; self.clicked=False; self.last_read=-100.
+        self.last_click=False; self.clicked=False; self.last_read=-100.; self.resolved=False
+    @staticmethod
+    def near(first,second,radius=16):
+        return bool(first and second and max(abs(first[0]-second[0]),abs(first[1]-second[1]))<=radius)
+    def matches(self,hwnd,cursor):
+        return hwnd==self.window and self.near(self.anchor,cursor)
+    def mark_success(self,hwnd,cursor):
+        if self.matches(hwnd,cursor):self.resolved=True
     def feed(self, hwnd, cursor, now, available=True):
         if hwnd is None or cursor is None:
             self.reset();return False
         x,y,down=cursor
         if hwnd!=self.window:
             self.reset();self.window=hwnd
-        if self.anchor is None or max(abs(x-self.anchor[0]),abs(y-self.anchor[1]))>10:
-            self.anchor=(x,y);self.since=now;self.tries=0;self.clicked=False
+        if not self.near(self.anchor,(x,y),12):
+            self.anchor=(x,y);self.since=now;self.tries=0;self.clicked=False;self.resolved=False
         if down and not self.last_click:
             self.clicked=True;self.since=now
         self.last_click=down
-        if not available or now-self.last_read<.7:return False
+        if not available or now-self.last_read<.45:return False
         dwell=now-self.since
-        if self.clicked and dwell>=.16:
-            self.clicked=False;self.tries=1
-        elif not self.clicked and ((self.tries==0 and dwell>=.55) or (self.tries==1 and dwell>=2.25)):
+        if self.clicked and dwell>=.12:
+            self.clicked=False;self.tries=1;self.resolved=False
+        elif not self.clicked and not self.resolved and ((self.tries==0 and dwell>=.35) or (self.tries==1 and dwell>=1.2) or (self.tries==2 and dwell>=2.6)):
             self.tries+=1
         else:return False
         self.last_read=now
@@ -105,12 +113,34 @@ class Drafts:
         if not re.fullmatch('[a-f0-9]{32}',key):raise ValueError('Captura inválida.')
         return self.root/(key+'.png'),self.root/(key+'.json')
 
-    def add(self,image,name):
+    def add(self,image,name,signature=None):
         key=uuid4().hex
         img,info=self.paths(key)
         av.atomic_write(img,lambda p:image.convert('RGB').save(p,format='PNG',compress_level=3))
-        av.atomic_write(info,lambda p:p.write_text(json.dumps({'name':name}),encoding='utf-8'))
+        data={'name':name}
+        if signature is not None:data['signature']=base64.b64encode(signature).decode('ascii')
+        av.atomic_write(info,lambda p:p.write_text(json.dumps(data),encoding='utf-8'))
         return key
+
+    def add_unique(self,image,name):
+        # Images of the same layout can vary slightly when a player marker
+        # moves. Compare compact central signatures, not file size or timestamp.
+        from avalon_vision import map_signature,map_signature_distance
+        signature=map_signature(image);namekey=av.name_key(name)
+        # Only automatic captures have signatures; never delete or replace
+        # old manual drafts. Bounded lookback keeps background activity cheap.
+        for key in self.keys()[-40:]:
+            try:
+                _,info=self.paths(key);data=json.loads(info.read_text(encoding='utf-8'))
+                oldname=av.name_key(data.get('name',''))
+                if namekey and oldname and namekey!=oldname:continue
+                old=base64.b64decode(data.get('signature',''),validate=True)
+                # Never conflate differently named maps; for unnamed captures,
+                # require almost identical pixels in the actual map interior.
+                limit=4.0 if namekey and oldname==namekey else 1.5
+                if map_signature_distance(signature,old)<=limit:return key,False
+            except (OSError,ValueError,TypeError):continue
+        return self.add(image,name,signature),True
 
     def keys(self):
         return [p.stem for p in sorted(self.root.glob('*.json'),key=lambda p:p.stat().st_mtime)

@@ -3,12 +3,13 @@ from datetime import datetime
 import queue
 import threading
 import time
+from uuid import uuid4
 import tkinter as tk
 from tkinter import ttk, messagebox
 
 import fama as fm
 import avalon_windows as win
-import avalon_vision as vision
+import fama_tela as screen
 
 
 def number(value):
@@ -39,7 +40,7 @@ class FamePanel:
         self.earliest = 0.0
         self.results = queue.Queue()
         self.api = fm.ProfileAPI()
-        self.ocr_session=None;self.ocr_tracker=fm.VisibleFame();self.ocr_active=False;self.ocr_next=0.
+        self.monitor=None;self.screen_id=None;self.screen_seen=set();self.screen_test_until=0.;self.screen_pending=[]
         self.button = ttk.Button(side, text="Fama • sessões", style="Nav.TButton", command=self.open)
         self.button.pack(fill="x", pady=2, before=app.catnav)
 
@@ -73,13 +74,16 @@ class FamePanel:
         self.history_page = ttk.Frame(self.notebook, padding=10)
         self.notebook.add(self.session_page, text="Sessão")
         self.notebook.add(self.history_page, text="Histórico")
-        self.status = tk.StringVar(w, value="Informe seu personagem e inicie uma sessão.")
+        self.status = tk.StringVar(w, value="Inicie uma sessão. No modo Tela, o personagem é opcional.")
         self.session_ui()
         self.history_ui()
         self.notebook.bind("<<NotebookTabChanged>>", lambda e: self.render_history()
                            if self.notebook.select() == str(self.history_page) else None)
         ttk.Label(frame, textvariable=self.status, wraplength=700, justify="left").pack(fill="x", pady=(5, 0))
         self.render_history()
+        if self.history_rows:
+            recent=next(iter(self.history_rows.values()))
+            if recent.get("name")!="Sessão local":self.name.set(recent.get("name",""))
         self.render()
         self.tick()
 
@@ -91,7 +95,7 @@ class FamePanel:
         self.region = tk.StringVar(w, value=fm.SERVERS.get(default, fm.SERVERS["west"])[0])
         self.metric = tk.StringVar(w, value=fm.METRICS["pve"])
         self.activity = tk.StringVar(w, value="Avalon")
-        self.mode = tk.StringVar(w, value="Tela (experimental)" if win.IS_WINDOWS else "API pública")
+        self.mode = tk.StringVar(w, value="Tela (ao vivo)" if win.IS_WINDOWS else "API pública")
         self.manual_metric=tk.StringVar(w,value=fm.METRICS["pve"])
         self.fallback=tk.StringVar(w,value=fm.METRICS["pve"])
         self.fields = []
@@ -106,27 +110,33 @@ class FamePanel:
             widget.pack(fill="x")
             self.fields.append((widget, "normal" if values is None else "readonly"))
             return widget
-        field(row, "Personagem (nome exato)", self.name, width=24)
+        field(row, "Personagem (obrigatório na API)", self.name, width=24)
         field(row, "Servidor", self.region, [v[0] for v in fm.SERVERS.values()], 12)
         field(row, "Medir fama de", self.metric, list(fm.METRICS.values()), 20)
         row2 = ttk.Frame(p)
         row2.pack(fill="x", pady=(6, 4))
         field(row2, "Atividade (rótulo para o histórico)", self.activity, width=22)
-        field(row2, "Fonte", self.mode, (["API pública", "Tela (experimental)", "Manual"] if win.IS_WINDOWS else ["API pública", "Manual"]), 20)
+        field(row2, "Fonte", self.mode, (["API pública", "Tela (ao vivo)", "Manual"] if win.IS_WINDOWS else ["API pública", "Manual"]), 20)
         self.start_button = ttk.Button(row2, text="Iniciar sessão", command=self.start)
         self.start_button.pack(side="left", anchor="s", padx=(0, 4))
         self.end_button = ttk.Button(row2, text="Encerrar", command=self.end)
         self.end_button.pack(side="left", anchor="s")
         self.mode.trace_add("write", lambda *_: self.controls())
-        ttk.Label(p, text="API: pode atrasar e não mede em tempo real. Tela: lê apenas avisos de fama visíveis no jogo; "
-                         "selecione Combate ou Coleta para avisos com ícone sem categoria. Manual: registre a fama por categoria.",
+        ttk.Label(p, text="Tela: lê o número principal ao lado do ícone vermelho de fama, sem somar os bônus. "
+                         "Escolha Combate ou Coleta conforme sua atividade. API: separa categorias pelos totais do perfil, mas pode atrasar.",
                   wraplength=850, justify="left").pack(anchor="w", pady=4)
         line=ttk.Frame(p);line.pack(fill="x",pady=4)
         ttk.Label(line,text="Atividade atual para ícone de fama (modo Tela):").pack(side="left")
         self.fallback_box=ttk.Combobox(line,textvariable=self.fallback,state="readonly",
             values=["Não classificar",fm.METRICS["pve"],fm.METRICS["gathering"]],width=24)
         self.fallback_box.pack(side="left",padx=6)
-        self.fallback.trace_add("write",lambda *_:self.ocr_tracker.reset())
+        self.fallback.trace_add("write",lambda *_:self.change_activity())
+        self.screen_test_button=ttk.Button(line,text="Testar leitura (15 s)",command=self.test_screen)
+        if win.IS_WINDOWS:self.screen_test_button.pack(side="left",padx=4)
+        self.screen_debug=tk.StringVar(w,value="")
+        self.screen_diag=tk.StringVar(w,value="")
+        ttk.Label(p,textvariable=self.screen_debug,wraplength=850,justify="left").pack(anchor="w")
+        ttk.Label(p,textvariable=self.screen_diag,wraplength=850,justify="left").pack(anchor="w")
         overview=ttk.Frame(p);overview.pack(fill="x",pady=(4,2))
         self.category_gains={};self.category_rates={}
         for i,key in enumerate(("pve","gathering")):
@@ -240,19 +250,20 @@ class FamePanel:
     def controls(self):
         if not hasattr(self, "add_button"):
             return
-        blocked = self.busy or self.active is not None
+        blocked = self.busy or self.active is not None or self.screen_test_until>0
         # Hidden or idle windows need no periodic Tcl state writes.
         signature=(self.busy,self.active is not None,self.active["mode"] if self.active else None,
-                   self.mode.get(),time.monotonic()>=self.earliest)
+                   self.mode.get(),time.monotonic()>=self.earliest,self.screen_test_until>0)
         if signature==getattr(self,'_controls_signature',None):return
         self._controls_signature=signature
         for widget, normal in self.fields:
             widget.configure(state="disabled" if blocked else normal)
         self.start_button.configure(state="disabled" if blocked else "normal")
+        self.screen_test_button.configure(state="disabled" if blocked or not win.IS_WINDOWS else "normal")
         self.end_button.configure(state="normal" if self.active is not None and not self.busy else "disabled")
         manual = self.active is not None and self.active["mode"] in ("manual","ocr") and not self.busy
         self.manual_box.configure(state="readonly" if manual else "disabled")
-        self.fallback_box.configure(state="readonly" if self.mode.get()=="Tela (experimental)" else "disabled")
+        self.fallback_box.configure(state="readonly" if self.mode.get()=="Tela (ao vivo)" else "disabled")
         self.amount_entry.configure(state="normal" if manual else "disabled")
         self.add_button.configure(state="normal" if manual else "disabled")
         can_refresh = self.active is not None and self.active["mode"] == "api" and not self.busy and time.monotonic() >= self.earliest
@@ -278,32 +289,33 @@ class FamePanel:
         for key, label in fm.METRICS.items():
             self.breakdown.item(key, values=(label, number(fm.gain(s, key)), number(s["latest"].get(key))))
 
-    def persist(self, session, active=True):
+    def persist(self, session, active=True, live=False):
         # Persist first. UI never claims a change was saved if the DB write fails.
-        self.store.save(session)
+        self.store.save(session,timeout=.15 if live else 3)
         self.active = session if active else None
         self.displayed = session
-        self.render_history()
+        if not live or self.notebook.select()==str(self.history_page):self.render_history()
         self.render()
 
     def start(self):
-        if self.busy or self.active is not None or getattr(self.app, "_update_installing", False):
+        if self.busy or self.active is not None or self.screen_test_until or getattr(self.app, "_update_installing", False):
             return
         server = next(k for k, v in fm.SERVERS.items() if v[0] == self.region.get())
         metric = next(k for k, v in fm.METRICS.items() if v == self.metric.get())
         name, activity = self.name.get().strip(), self.activity.get().strip()
-        if not name or len(name) > 80:
-            self.status.set("Informe o nome do personagem.")
+        if len(name)>80 or (not name and self.mode.get()=="API pública"):
+            self.status.set("Informe o nome exato do personagem para a API.")
             return
+        if not name:name="Sessão local"
         if self.mode.get() != "API pública":
             try:
-                local=self.mode.get()=="Tela (experimental)"
-                self.ocr_tracker.reset()
-                if local:
-                    self.ocr_session=win.OCRSession();self.ocr_next=0.
+                local=self.mode.get()=="Tela (ao vivo)"
+                if local and not win.IS_WINDOWS:raise RuntimeError("Captura de tela disponível no Windows.")
+                if local and metric in ("pve","gathering"):self.fallback.set(fm.METRICS[metric])
                 self.manual_metric.set(fm.METRICS[metric])
                 self.persist(fm.new_session(server, name, metric, activity, multi=True,mode="ocr" if local else "manual"))
-                self.status.set("Tela ativa: volte ao Albion. Só avisos explícitos de fama são contabilizados." if local else
+                if local:self.start_monitor(self.active["id"])
+                self.status.set("Tela ativa: volte ao Albion e deixe os avisos de fama visíveis na região central." if local else
                                 "Sessão manual ativa. Selecione a categoria e some a fama recebida.")
                 if not local:self.amount_entry.focus_set()
             except Exception as exc:
@@ -353,6 +365,12 @@ class FamePanel:
     def end(self):
         if self.busy or not self.active or getattr(self.app, "_update_installing", False):
             return
+        if self.active["mode"]=="ocr":
+            # Commit already detected popups before finalizing.
+            self.poll_screen()
+            if self.screen_pending:
+                self.status.set("Há lançamentos aguardando gravação. Tente encerrar novamente.");return
+            self.stop_monitor()
         s = self.active
         if s["mode"] == "api" and not messagebox.askyesno(
                 "Encerrar sessão", "Guardar a sessão com a última consulta aceita?\n"
@@ -361,82 +379,115 @@ class FamePanel:
             return
         try:
             self.persist(fm.finish(s), active=False)
-            if self.ocr_session:self.ocr_session.close();self.ocr_session=None
-            self.ocr_tracker.reset()
             self.status.set("Sessão encerrada e guardada no histórico.")
         except Exception as exc:
             self.status.set(f"Não foi possível encerrar: {exc}")
 
-    def screen_tick(self):
-        s=self.active
-        if not s or s["mode"]!="ocr" or self.ocr_active or time.monotonic()<self.ocr_next:return
-        if getattr(self.app,"_update_installing",False):return
-        hwnd=win.foreground_game()
-        if not hwnd:
-            self.ocr_tracker.reset();return
-        self.ocr_active=True;self.ocr_next=time.monotonic()+1.3
-        session=self.ocr_session;ident=s["id"]
-        fallback=next((k for k,v in fm.METRICS.items() if v==self.fallback.get()),None)
-        def worker():
-            try:
-                image=win.capture(hwnd)
-                roi=vision.crop_rel(image,(.12,.10,.91,.88))
-                # OCR on the visible playfield only, not chat or the minimap.
-                data=session.read_details(roi)
-                icons=fm.red_fame_events(roi,data["lines"],fallback)
-                self.results.put(("screen",(ident,data["text"],fallback,icons),None))
-            except Exception as exc:self.results.put(("screen",(ident,"",fallback,{}),str(exc)[:150]))
-        threading.Thread(target=worker,name="AMA-Fama-Tela",daemon=True).start()
+    def activity_key(self):
+        return next((k for k in ("pve","gathering") if self.fallback.get()==fm.METRICS[k]),None)
+
+    def change_activity(self):
+        if self.monitor:self.monitor.category=self.activity_key()
+
+    def start_monitor(self,ident):
+        self.stop_monitor();self.screen_id=ident;self.screen_seen=set();self.screen_pending=[]
+        out=self.results
+        def emit(kind,data):out.put(("screen",(ident,kind,data),None))
+        self.monitor=screen.Monitor(win.foreground_game,win.capture,screen.LocalOCR(win.OCRSession()),emit,self.activity_key())
+        if ident.startswith("test:"):self.monitor.gate.initial=False
+        self.monitor.start()
+
+    def stop_monitor(self):
+        if self.monitor:self.monitor.close();self.monitor=None
+        self.screen_id=None;self.screen_test_until=0.
+
+    def test_screen(self):
+        if self.busy or self.active or not win.IS_WINDOWS:return
+        self.start_monitor("test:"+uuid4().hex);self.screen_test_until=time.monotonic()+15
+        self.screen_debug.set("Teste ativo por 15 s. Volte ao Albion e obtenha fama; a leitura não será somada.")
+        self.controls()
+
+    def handle_screen(self,session):
+        ident,kind,data=session
+        if ident!=self.screen_id:return
+        if kind=="state":self.status.set(data)
+        elif kind=="diagnostic":
+            self.screen_health=data
+            self.screen_diag.set(f"Captura: {data['frames']} • ícones candidatos: {data.get('candidatos',0)} • fila OCR: {data['fila']} • descartes: {data['descartes']}")
+        elif kind=="read":
+            self.screen_debug.set("Última leitura: "+str(data))
+        elif kind=="gain":
+            serial,category,amount,raw=data
+            if serial in self.screen_seen:return
+            self.screen_seen.add(serial)
+            if len(self.screen_seen)>4096:self.screen_seen=set(sorted(self.screen_seen)[-2048:])
+            detail=f"Última leitura: +{number(amount)} • {fm.METRICS.get(category,'não classificada')}"
+            self.screen_debug.set(detail)
+            if not ident.startswith("test:") and category in fm.METRICS:self.screen_pending.append((category,amount))
+            if ident.startswith("test:"):self.status.set("Teste: valor identificado; nenhuma fama registrada.")
+
+    def flush_screen(self):
+        if not self.screen_pending or not self.active or self.active["mode"]!="ocr":return
+        pending=list(self.screen_pending);updated=self.active
+        try:
+            # One durable write per UI tick, not one query/redraw per popup.
+            for cat,amount in pending:updated=fm.add_manual(updated,amount,metric=cat)
+            updated["last_note"]="Última leitura de tela: +"+number(pending[-1][1])+" • "+fm.METRICS[pending[-1][0]]
+            self.persist(updated,live=True)
+            del self.screen_pending[:len(pending)]
+            self.status.set("Fama visível registrada e salva.")
+        except Exception as exc:self.status.set("Aguardando gravação da fama: "+str(exc)[:150])
+
+    def poll_screen(self):
+        for _ in range(40):
+            try:stage,session,error=self.results.get_nowait()
+            except queue.Empty:break
+            if stage=="screen":self.handle_screen(session)
+            else:
+                # API messages are normally processed by tick, not in OCR mode.
+                self.results.put((stage,session,error));break
+        self.flush_screen()
 
     def tick(self):
-        self.tick_id = None
-        if self.closed:
-            return
+        self.tick_id=None
+        if self.closed:return
         try:
-            stage, session, error = self.results.get_nowait()
-        except queue.Empty:
-            pass
-        else:
-            if stage=="screen":
-                self.ocr_active=False
-                ident,text,fallback,icons=session
-                if self.active and self.active["mode"]=="ocr" and self.active["id"]==ident:
-                    current_fallback=next((k for k,v in fm.METRICS.items() if v==self.fallback.get()),None)
-                    if error:self.status.set("Leitura da tela indisponível: "+error);self.ocr_next=time.monotonic()+5
-                    elif current_fallback==fallback:
-                        events=self.ocr_tracker.read(text,fallback,icons)
-                        if events:
-                            try:self.persist(fm.apply_visible(self.active,events));self.status.set("Fama visível registrada. Confira os totais por categoria.")
-                            except Exception as exc:self.status.set("Não foi possível registrar: "+str(exc))
-                        else:self.status.set("Monitorando avisos de fama na tela • nenhuma nova leitura confirmada.")
-                self.tick_id=self.app.after(400,self.tick);return
-            self.busy = False
-            if error:
-                self.status.set("Consulta indisponível: " + error + (" | Sessão preservada." if self.active else ""))
-            else:
-                try:
-                    self.persist(session)
-                    stale=session.get("stamp")
-                    note=(" Perfil sem atualização recente; os ganhos podem não aparecer ainda." if stale is None or time.time()-stale>fm.POLL_SECONDS*2 else "")
-                    self.status.set("Sessão ativa • consulta automática a cada 2 minutos."+note)
-                except Exception as exc:
-                    self.status.set(f"Não foi possível salvar a leitura: {exc}")
-            # Intervalo contado a partir da conclusão, inclusive em falhas.
-            self.next_due = time.monotonic() + fm.POLL_SECONDS
-            self.earliest = time.monotonic() + fm.MIN_QUERY_SECONDS
-        if self.active is not None and self.active["mode"] == "api" and time.monotonic() >= self.next_due:
-            self.refresh_now()
-        if self.active and self.active["mode"]=="ocr":self.screen_tick()
-        self.controls()
-        if self.active is not None and self.window.state() != "withdrawn":
-            self.rate_var.set(number(fm.hourly(self.active, time.time())))
-            self.clock_var.set(elapsed(fm.duration(self.active, time.time())))
-            for key in self.category_rates:self.category_rates[key].set(number(fm.hourly(self.active,time.time(),key))+" / h")
-        self.tick_id = self.app.after(400 if self.active and self.active["mode"]=="ocr" else 1000, self.tick)
+            for _ in range(40):
+                try:stage,session,error=self.results.get_nowait()
+                except queue.Empty:break
+                if stage=="screen":
+                    self.handle_screen(session);continue
+                self.busy=False
+                if error:self.status.set("Consulta indisponível: "+error+(" | Sessão preservada." if self.active else ""))
+                else:
+                    try:
+                        self.persist(session)
+                        stamp=session.get("stamp")
+                        stale=stamp is None or time.time()-stamp>fm.POLL_SECONDS*2
+                        note=" Perfil sem atualização recente; não equivale à fama em tempo real." if stale else ""
+                        missing=[fm.METRICS[k] for k in ("pve","gathering") if session["latest"].get(k) is None]
+                        if missing:note+=" Sem dados: "+", ".join(missing)+"."
+                        self.status.set("API ativa • consulta a cada 2 minutos."+note)
+                    except Exception as exc:self.status.set("Não foi possível salvar a leitura: "+str(exc))
+                self.next_due=time.monotonic()+fm.POLL_SECONDS
+                self.earliest=time.monotonic()+fm.MIN_QUERY_SECONDS
+            self.flush_screen()
+            if self.screen_test_until and time.monotonic()>=self.screen_test_until:
+                self.stop_monitor();self.status.set("Teste encerrado. Confira a última leitura de tela acima.")
+            if self.active and self.active["mode"]=="api" and time.monotonic()>=self.next_due:self.refresh_now()
+            self.controls()
+            if self.active and self.window.state()!="withdrawn":
+                self.rate_var.set(number(fm.hourly(self.active,time.time())))
+                self.clock_var.set(elapsed(fm.duration(self.active,time.time())))
+                for key in self.category_rates:self.category_rates[key].set(number(fm.hourly(self.active,time.time(),key))+" / h")
+        except Exception as exc:self.status.set("Acompanhamento temporariamente indisponível: "+str(exc)[:150])
+        finally:
+            if not self.closed:self.tick_id=self.app.after(300 if self.monitor else 1000,self.tick)
 
     def shutdown(self):
+        if self.active and self.active["mode"]=="ocr":self.poll_screen()
+        self.stop_monitor()
         self.closed = True
-        if self.ocr_session:self.ocr_session.close();self.ocr_session=None
         if self.tick_id is not None:
             self.app.after_cancel(self.tick_id)
             self.tick_id = None

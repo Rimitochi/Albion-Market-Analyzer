@@ -31,6 +31,15 @@ class FameTests(unittest.TestCase):
         self.assertEqual(snap()["values"], {"pve":100000, "avalon":25000, "gathering":400,
             "crafting":800, "fishing":10, "farming":20, "pvp":50})
 
+    def test_alternate_public_counter_fields(self):
+        p={"Id":"player-id","Name":"Hero","PvEFame":5000,"GatheringFame":900,"CraftingFame":700}
+        values=f.profile_snapshot(p,"player-id")["values"]
+        self.assertEqual((values["pve"],values["gathering"],values["crafting"]),(5000,900,700))
+        s=self.start()
+        same=f.observe(s,snap(),now=1100)
+        self.assertIn("ainda não atualizado",same["last_note"])
+        self.assertEqual(f.gain(same),0)
+
     def test_delta_and_hourly_no_double_count(self):
         s = self.start()
         new = f.observe(s, snap(140000, 55000), now=2800)

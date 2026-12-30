@@ -40,7 +40,36 @@ class VisionTests(unittest.TestCase):
         result=v.read_map(frame,self.records,read)
         self.assertEqual(result.key,'tebitosodoxlum')
         self.assertLess(result.image.width,frame.width)
-        read.assert_called_once()
+        self.assertEqual(read.call_count,2)
+
+    def test_conflicting_map_names_go_to_review(self):
+        r=v.read_map(self.frame(),self.records,Mock(side_effect=['VI Tebitos-Odoxlum','Ouyos-Aoeuam']))
+        self.assertIsNone(r.key)
+        self.assertIsNotNone(r.image)
+        self.assertIn('diverge',r.note)
+
+    def test_n_waits_for_stable_map_never_accepts_close(self):
+        from threading import Event
+        opened=self.frame();closed=self.frame(False)
+        def run(frames,cancel=None):
+            t=[0.];calls=[0]
+            def grab():
+                i=calls[0];calls[0]+=1
+                return frames[min(i,len(frames)-1)]
+            def wait(seconds):t[0]+=seconds
+            result=v.capture_stable_map(grab,cancel,lambda:t[0],wait)
+            return result,calls[0]
+        (image,before),calls=run([closed,closed,opened,opened])
+        self.assertIs(image,opened);self.assertIs(before,closed)
+        self.assertGreaterEqual(calls,4)
+        for seq in ([opened,closed],[closed,opened,closed],[closed,closed]):
+            with self.subTest(seq=seq):self.assertEqual(run(seq)[0],(None,None))
+        cancelled=Event();cancelled.set()
+        self.assertEqual(run([closed,opened,opened],cancelled)[0],(None,None))
+
+    def test_animation_geometry_is_not_a_stable_frame(self):
+        a=self.frame();b=self.frame(size=(1280,720))
+        self.assertFalse(v.stable_bounds(v.visible_map_bounds(a),v.visible_map_bounds(b),a.size))
 
     def test_dimmed_title_with_independent_header(self):
         read=Mock(side_effect=['Te bitos-OdoXI Un','Tebitas-Odoxiium','','','','bitos-Odoxlum'])
@@ -68,8 +97,18 @@ class VisionTests(unittest.TestCase):
         self.assertEqual(v.portal_key('Estrada de Avalon para Ouyos-Aoeuam',self.records,current),destination)
         self.assertIsNone(v.portal_key('Tebitos-Odoxlum',self.records,current))
         self.assertIsNone(v.portal_key('Ouyos-Aoeuam\nCasitos-Alieam',self.records,current))
-        self.assertEqual(v.read_portal(self.frame(),(890,470),self.records,Mock(side_effect=['Tebitos-Odoxlum','Ouyos-Aoeuam'])),destination)
+        self.assertEqual(v.read_portal(self.frame(),(890,470),self.records,Mock(side_effect=['Ouyos-Aoeuam','Tebitos-Odoxlum'])),destination)
         self.assertEqual(v.read_portal(self.frame(),(500,260),self.records,Mock(return_value='Ouyos-Aoeuam'),current),destination)
+
+    def test_unknown_portal_only_with_tooltip_context(self):
+        current='tebitosodoxlum'
+        r=v.portal_details('Portal para Novatus-Mappum',self.records,current)
+        self.assertEqual((r.key,r.name),(None,'Novatus-Mappum'))
+        self.assertIsNone(v.portal_details('Novatus-Mappum',self.records,current))
+        r=v.portal_details('Tebitos-Odoxlum\nPortal para Novatus-Mappum',self.records,current)
+        self.assertEqual(r.name,'Novatus-Mappum')
+        r=v.portal_details('Portal para Ouyos-Aoeuam',self.records,current)
+        self.assertEqual(r.key,'ouyosaoeuam')
 
     def test_center_and_padding(self):
         im=Image.new('RGB',(600,400),(128,128,128))

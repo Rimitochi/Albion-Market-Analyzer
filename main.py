@@ -1395,7 +1395,7 @@ def chest_destinations(cfg,uid,quality,qty,prices,method,books=None,limit=3,quot
 
 class IntegratedCapture:
     def __init__(self):
-        self.actions=AMAActionTracker();self.action_diagnostics={};self.action_shapes=deque(maxlen=80);self.action_important=deque(maxlen=40);self.action_flow=None;self.direction='server';self.reader=MarketPacketReader(self.observe_action);self.out_reader=MarketPacketReader(self.observe_action);self.stop_event=threading.Event();self.lock=threading.Lock();self.context=None;self.status='Iniciando captura experimental';self.packets=0;self.count=0;self.last=0;self.rejected=0;self.thread=None;self.changed=set();self.unique=set();self.server='west';self.enabled=True;self.zone_city=None;self.location_source='Aguardando mudança de região';self.location_flow=None;self.location_seen=deque(maxlen=128);self.market_override=False;self.track_requests=queue.SimpleQueue()
+        self.actions=AMAActionTracker();self.action_diagnostics={};self.action_shapes=deque(maxlen=80);self.action_important=deque(maxlen=40);self.action_flow=None;self.direction='server';self.reader=MarketPacketReader(self.observe_action);self.out_reader=MarketPacketReader(self.observe_action);self.stop_event=threading.Event();self.lock=threading.Lock();self.context=None;self.status='Iniciando captura experimental';self.packets=0;self.count=0;self.last=0;self.rejected=0;self.thread=None;self.changed=set();self.unique=set();self.server='west';self.enabled=True;self.zone_city=None;self.location_source='Aguardando mudança de região';self.location_flow=None;self.location_seen=deque(maxlen=128);self.market_override=False;self.track_requests=queue.SimpleQueue();self.offer_writes=queue.Queue(maxsize=64);self.offer_writer=None;self.offer_dropped=0;self.capture_errors=deque(maxlen=10);self.capture_interfaces=0
     def request_tracking(self,session,targets,server=None,session_meta=None):
         self.track_requests.put((session,dict(targets),server,session_meta))
         if self.lock.acquire(blocking=False):
@@ -1476,6 +1476,9 @@ class IntegratedCapture:
                     shape=' '.join(f'{k}:{type(v).__name__}'+(f'[{len(v)}]' if isinstance(v,(list,bytes,tuple)) else '') for k,v in sorted(p.items()) if k not in (252,253))
                     self.action_shapes.append(f'{datetime.now().strftime("%H:%M:%S")} {kind} {code}'+(f' retorno={rc}' if rc is not None else '')+f' wire={diagnostic.get("wire")} '+shape)
                 if not self.context:
+                    if code==83 and kind in ('request','response'):
+                        self._action_count(('Compra 83','ignorada: cidade não identificada'))
+                        self.actions.purchase_state='Compra observada sem cidade confirmada; não registrada.';self.actions.rev+=1
                     if kind=='event' and code==99:
                         self._action_count(('event 99','ignorado: cidade não identificada'))
                         self.action_important.append('Evento 99 recebido sem cidade identificada; baú não vinculado. Reabra após identificar a cidade.')
@@ -1496,7 +1499,7 @@ class IntegratedCapture:
     def action_report(self):
         with self.lock:
             a=self.actions;a.expire_purchases(time.time());d=dict(self.action_diagnostics);shapes=list(self.action_shapes);context=bool(self.context);enc=self.reader.encrypted+self.out_reader.encrypted
-            lines=[f'Auto {APP_VERSION[3]} — diagnóstico passivo','Cidade confirmada: '+('sim' if context else 'não'),'Cidade atual: '+(self.context[1] if self.context else 'não identificada'),'Origem da cidade: '+self.location_source,f'Mensagens cifradas: {enc}', 'Baú: '+a.chest_state,'Compras: '+a.purchase_state,'Operação acompanhada: '+('sim' if a.session else 'não'),f'Solicitações aguardando resposta: {sum(map(len,a.pending.values()))}',f'Itens-alvo da operação: {len(a.targets)}',f'Ofertas locais correlacionáveis: {len(a.orders)}',f'Ofertas analisadas / rejeitadas: {a.offer_seen} / {a.offer_reject}', 'Última situação de compra: '+a.last_purchase, a.last_items, a.last_attach,'', 'Mensagens reconhecidas (código / quantidade):']
+            lines=[f'Auto {APP_VERSION[3]} — diagnóstico passivo','Cidade confirmada: '+('sim' if context else 'não'),'Cidade atual: '+(self.context[1] if self.context else 'não identificada'),'Origem da cidade: '+self.location_source,f'Mensagens cifradas: {enc}', 'Baú: '+a.chest_state,'Compras: '+a.purchase_state,'Operação acompanhada: '+('sim' if a.session else 'não'),f'Solicitações aguardando resposta: {sum(map(len,a.pending.values()))}',f'Itens-alvo da operação: {len(a.targets)}',f'Ofertas locais correlacionáveis: {len(a.orders)}',f'Ofertas analisadas / rejeitadas: {a.offer_seen} / {a.offer_reject}', 'Última situação de compra: '+a.last_purchase, a.last_items, a.last_attach,f'Interfaces abertas: {self.capture_interfaces} | Fila de preços: {self.offer_writes.qsize()} | Ofertas descartadas por fila cheia: {self.offer_dropped}',*self.capture_errors,'', 'Mensagens reconhecidas (código / quantidade):']
             lines.extend(f'{kind} {code}: {d.get((kind,code),0)}' for kind,code in [('response',2),('response',41),('request',98),('response',98),('event',99),('event',28),('event',30),('event',32),('event',33),('event',35),('request',83),('response',83)])
             lines+=['','Contagem geral (inclui códigos não reconhecidos pelo rastreador):']
             lines.extend(' / '.join(map(str,k))+': '+str(v) for k,v in sorted(d.items(),key=lambda kv:(-kv[1],str(kv[0])))[:100])
@@ -1529,59 +1532,104 @@ class IntegratedCapture:
 
     def start(self):
         if self.thread and self.thread.is_alive():return
-        self.stop_event.clear();self.thread=threading.Thread(target=self.run,daemon=True);self.thread.start()
+        self.stop_event.clear()
+        if self.offer_writer is None or not self.offer_writer.is_alive():
+            self.offer_writer=threading.Thread(target=self.write_offers,name='AMA-Ofertas',daemon=True);self.offer_writer.start()
+        self.thread=threading.Thread(target=self.run,name='AMA-Captura',daemon=True);self.thread.start()
     def stop(self):self.stop_event.set()
+
+    def enqueue_offers(self,context,orders,now):
+        # Do not block reception of location, chest and purchase packets on a
+        # busy market/history database. Only price observations may be dropped.
+        try:self.offer_writes.put_nowait((context,orders,now))
+        except queue.Full:
+            self.offer_dropped+=len(orders);self.rejected+=len(orders)
+
+    def write_offers(self):
+        while not self.stop_event.is_set() or not self.offer_writes.empty():
+            try:context,orders,seen=self.offer_writes.get(timeout=.3)
+            except queue.Empty:continue
+            try:
+                changed=set();n=store_local_orders(context[0],orders,context[1],now=seen,changed=changed)
+                with self.lock:
+                    self.changed.update(changed);self.unique.update(changed);self.count+=n;self.rejected+=len(orders)-n;self.last=max(self.last,seen) if n else self.last
+            except Exception as ex:
+                with self.lock:
+                    self.capture_errors.append('Gravação de preços: '+str(ex)[:120]);self.rejected+=len(orders)
+
+    def process_datagram(self,incoming,flow,payload):
+        # Split out the deterministic packet path for regression tests.
+        with self.lock:
+            self.apply_tracking_requests()
+            if not self.enabled:return
+            self.action_flow=(flow[1],flow[0],flow[3],flow[2]) if incoming else flow
+            if not incoming:
+                self.direction='client';self.out_reader.feed(payload,flow);return
+            self.direction='server';self.packets+=1;orders=self.reader.feed(payload,flow)
+            if not orders:return
+            context=self.market_context(orders)
+            if context is None:self.rejected+=len(orders);return
+            try:
+                now=time.time()
+                for e in orders:self.actions.offer(self.action_flow,e,now)
+                self.enqueue_offers(context,orders,now)
+            except Exception as ex:self.capture_errors.append('Oferta: '+str(ex)[:120])
+
     def run(self):
         try:
             from scapy.all import sniff, UDP, IP, IPv6, conf, get_working_ifaces
             if sys.platform=='win32':conf.use_pcap=True
             if sys.platform=='win32' and not conf.use_pcap:raise RuntimeError('Npcap não encontrado')
-            ifaces=[i for i in get_working_ifaces() if 'loopback' not in str(i).lower()]
-            if not ifaces:raise RuntimeError('Nenhuma interface ativa')
-            def packet(pkt):
+        except ModuleNotFoundError as ex:
+            with self.lock:self.status=f'Módulo ausente: {ex.name}. Confira o Python em Diagnóstico.'
+            return
+        except Exception as ex:
+            with self.lock:self.status='Captura indisponível: '+str(ex)[:160]
+            return
+        def packet(pkt):
+            try:
                 if UDP not in pkt:return
                 incoming=int(pkt[UDP].sport)==5056
                 if not incoming and int(pkt[UDP].dport)!=5056:return
                 ip=pkt.getlayer(IP) or pkt.getlayer(IPv6)
                 if ip is None:return
                 flow=(ip.src,ip.dst,int(pkt[UDP].sport),int(pkt[UDP].dport))
+                self.process_datagram(incoming,flow,bytes(pkt[UDP].payload))
+            except Exception as ex:
+                with self.lock:self.capture_errors.append('Pacote: '+type(ex).__name__+': '+str(ex)[:100])
+        while not self.stop_event.is_set():
+            sockets=[]
+            try:
+                ifaces=[i for i in get_working_ifaces() if 'loopback' not in str(i).lower()]
+                # Open each interface independently. One dead/VPN adapter must
+                # not stop all capture, and sockets stay open BETWEEN polls.
+                for iface in ifaces:
+                    if self.stop_event.is_set():break
+                    try:sockets.append(conf.L2listen(iface=iface,filter='udp port 5056'))
+                    except Exception as ex:
+                        with self.lock:self.capture_errors.append('Interface não aberta: '+str(ex)[:120])
+                with self.lock:self.capture_interfaces=len(sockets)
+                if not sockets:raise RuntimeError('Nenhuma interface de captura disponível; verifique Npcap.')
+                with self.lock:self.status=f'Escutando UDP 5056 • {len(sockets)} interfaces ativas'
+                last_count=self.packets;idle_since=time.monotonic()
+                while not self.stop_event.is_set():
+                    # Scapy does not close caller-supplied opened_socket objects.
+                    # A short, bounded poll now has no socket reopen/50 ms gap.
+                    sniff(opened_socket=sockets,store=False,prn=packet,timeout=1)
+                    now=time.monotonic()
+                    if self.packets!=last_count:last_count=self.packets;idle_since=now
+                    elif now-idle_since>=45:break   # refresh adapters after idle/VPN change
+            except Exception as ex:
                 with self.lock:
-                    self.apply_tracking_requests()
-                    if not self.enabled:return
-                    self.action_flow=(flow[1],flow[0],flow[3],flow[2]) if incoming else flow
-                    # ChangeCluster can arrive on the old connection; the next
-                    # explicit location response supersedes it. Flow is not a city ID.
-                    if not incoming:
-                        self.direction='client';self.out_reader.feed(bytes(pkt[UDP].payload),flow)
-                        return
-                    self.direction='server';self.packets+=1;orders=self.reader.feed(bytes(pkt[UDP].payload),flow)
-                    if not orders:return
-                    context=self.market_context(orders)
-                    if context is None:self.rejected+=len(orders);return
-                    try:
-                        for e in orders:self.actions.offer(self.action_flow,e,time.time())
-                    except Exception as ex:self.status='Erro local: '+str(ex)[:140];return
-                try:
-                    changed=set();n=store_local_orders(context[0],orders,context[1],changed=changed)
-                    with self.lock:
-                        self.changed.update(changed);self.unique.update(changed);self.count+=n;self.rejected+=len(orders)-n;self.last=time.time() if n else self.last
-                except Exception as ex:
-                    with self.lock:self.status='Erro local: '+str(ex)[:140]
-            with self.lock:self.status='Escutando UDP 5056; identificação automática de cidade'
-            # Restore the bounded capture loop used by Auto18. Closing the
-            # capture has a bounded wait and doesn't leave a nested sniffer alive.
-            while not self.stop_event.is_set():
-                if not self.enabled:
-                    self.stop_event.wait(.3);continue
-                sniff(iface=ifaces,filter='udp port 5056',store=False,prn=packet,timeout=1)
-                # Give the OS/UI time even when many interfaces are busy.
-                self.stop_event.wait(.05)
-            with self.lock:self.status='Captura parada'
-        except ModuleNotFoundError as ex:
-            with self.lock:
-                self.status=f'Módulo ausente: {ex.name}. Confira o Python em Diagnóstico.'
-        except Exception as ex:
-            with self.lock:self.status='Captura indisponível: '+str(ex)[:160]
+                    self.status='Captura indisponível; nova tentativa automática: '+str(ex)[:125]
+                    self.capture_errors.append(str(ex)[:130])
+                self.stop_event.wait(3)
+            finally:
+                for sock in sockets:
+                    try:sock.close()
+                    except Exception:pass
+                with self.lock:self.capture_interfaces=0
+        with self.lock:self.status='Captura parada'
 
 
 def provider_http(name,url,params):

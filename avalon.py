@@ -86,12 +86,12 @@ def safe_image(source):
             raise ValueError('Use uma imagem PNG, JPEG, WebP ou BMP.')
         return ImageOps.exif_transpose(img).convert('RGBA' if 'A' in img.getbands() or 'transparency' in img.info else 'RGB')
 
-def remote_image(row,cache_path=None):
+def remote_image(row,cache_path=None,timeout=8):
     slug = row['name'].lower()
     if not re.fullmatch(r'[a-z0-9-]+',slug):
         raise ValueError('Mapa não possui imagem de referência.')
     url = MAP_URL + quote(slug) + '.webp'
-    with urlopen(Request(url,headers={'User-Agent':'AlbionMarketAnalyzer/Avalon'}),timeout=8) as response:
+    with urlopen(Request(url,headers={'User-Agent':'AlbionMarketAnalyzer/Avalon'}),timeout=timeout) as response:
         if urlsplit(response.geturl()).hostname != 'raw.githubusercontent.com':
             raise ValueError('Origem de imagem inesperada.')
         data = response.read(MAX_IMAGE_BYTES+1)
@@ -107,13 +107,13 @@ def reference_path(row,root):
     key=name_key(row['name'])
     return Path(root)/'avalon'/'referencias'/(sha256(key.encode('utf-8')).hexdigest()+'.webp')
 
-def reference_image(row,root):
+def reference_image(row,root,timeout=8):
     # Cache privado, separado dos prints. A origem permanece Avalon Atlas.
     dest=reference_path(row,root)
     if dest.is_file():
         try:return safe_image(dest)
         except (OSError,ValueError):pass
-    return remote_image(row,cache_path=dest)
+    return remote_image(row,cache_path=dest,timeout=timeout)
 
 def download_library(rows,root,cancel,progress,interval=.5):
     """Download opcional, sequencial, pausável e retomável de imagens públicas."""
@@ -174,6 +174,14 @@ class Archive:
             if key not in combined:
                 combined[key] = {'name':row['name'],'tier':row.get('tier','?'),'spots':{},'chests':{},'dungeons':{}}
         return combined
+
+    def save_first(self,name,image,tier=None):
+        """Automatic capture is write-once. Only explicit review may replace.
+        Return the existing key without touching PNG, dates or capture count.
+        """
+        key=name_key(valid_name(name))
+        if self.has(key):return key,False
+        return self.update(name,tier=tier,image=image),True
 
     def update(self,name,tier=None,notes=None,image=None,prefer_larger=False):
         name=valid_name(name)

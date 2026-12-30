@@ -8,10 +8,12 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 
 from PIL import ImageGrab, ImageOps
 
 IS_WINDOWS=sys.platform=='win32'
+_FOREGROUND_CACHE=(None,0.,False)
 
 # WinRT OCR instalado no Windows. Todas as imagens ficam no computador.
 OCR_SCRIPT=r"""
@@ -42,6 +44,13 @@ try {
   $decoder = AwaitResult ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
   $bitmap = AwaitResult ($decoder.GetSoftwareBitmapAsync([Windows.Graphics.Imaging.BitmapPixelFormat]::Bgra8,[Windows.Graphics.Imaging.BitmapAlphaMode]::Premultiplied)) ([Windows.Graphics.Imaging.SoftwareBitmap])
   $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+  if ($null -eq $engine) {
+    $available = [Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages
+    foreach ($lang in $available) {
+      $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($lang)
+      if ($null -ne $engine) { break }
+    }
+  }
   if ($null -eq $engine) { throw 'AMA_OCR_NO_LANGUAGE' }
   $result = AwaitResult ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
   [Console]::Write($result.Text)
@@ -85,6 +94,13 @@ def _ocr_input(image,path):
 _init,_operation=OCR_SCRIPT.split('$file = AwaitResult',1)
 _operation=('$file = AwaitResult'+_operation).replace('$env:AMA_OCR_IMAGE','$path')
 _engine="""  $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+  if ($null -eq $engine) {
+    $available = [Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages
+    foreach ($lang in $available) {
+      $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($lang)
+      if ($null -ne $engine) { break }
+    }
+  }
   if ($null -eq $engine) { throw 'AMA_OCR_NO_LANGUAGE' }
 """
 _operation=_operation.replace(_engine,'').replace('  $stream.Dispose()','  if ($null -ne $bitmap) { $bitmap.Dispose() }\n  $stream.Dispose()').replace('[Console]::Write($result.Text)',r"""
@@ -213,6 +229,10 @@ def foreground_game():
         return None
     pid=w.DWORD()
     u.GetWindowThreadProcessId(hwnd,c.byref(pid))
+    global _FOREGROUND_CACHE
+    key=(hwnd,pid.value);now=time.monotonic()
+    previous,expires,ok=_FOREGROUND_CACHE
+    if key==previous and now<expires:return hwnd if ok else None
     handle=k.OpenProcess(0x1000,False,pid)
     if not handle:
         return None
@@ -221,7 +241,9 @@ def foreground_game():
         if not k.QueryFullProcessImageNameW(handle,0,path,c.byref(length)):
             return None
         exe=Path(path.value).name.lower().replace('-','').replace('_','')
-        return hwnd if exe in ('albiononline.exe','albiononlineclient.exe') else None
+        ok=exe in ('albiononline.exe','albiononlineclient.exe')
+        _FOREGROUND_CACHE=(key,now+2.,ok)
+        return hwnd if ok else None
     finally:
         k.CloseHandle(handle)
 

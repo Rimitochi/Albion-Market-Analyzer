@@ -24,18 +24,31 @@ class AvalonAuto(unittest.TestCase):
     def test_hover_estavel_clique(self):
         a=HoverGate()
         self.assertFalse(a.feed(33,(100,300,False),0))
-        self.assertFalse(a.feed(33,(104,305,False),.45))
-        self.assertTrue(a.feed(33,(105,306,False),.56))
-        self.assertFalse(a.feed(33,(100,300,False),1.5))
-        self.assertTrue(a.feed(33,(100,300,False),2.26))
+        self.assertFalse(a.feed(33,(104,305,False),.25))
+        self.assertTrue(a.feed(33,(105,306,False),.36))
+        self.assertFalse(a.feed(33,(100,300,False),.9))
+        self.assertTrue(a.feed(33,(100,300,False),1.21))
+        self.assertTrue(a.feed(33,(100,300,False),2.61))
         self.assertFalse(a.feed(33,(100,300,False),5))
         self.assertFalse(a.feed(33,(100,300,True),5.1))
-        self.assertTrue(a.feed(33,(100,300,False),5.28))
+        self.assertTrue(a.feed(33,(100,300,False),5.24))
         self.assertFalse(a.feed(33,(300,100,False),5.6))
         self.assertFalse(a.feed(33,(300,100,False),6.5,available=False))
         self.assertTrue(a.feed(33,(300,100,False),6.6))
         self.assertFalse(a.feed(None,None,8))
         self.assertFalse(a.feed(34,(300,100,False),8.1))
+
+    def test_hover_success_and_stale_cursor(self):
+        a=HoverGate()
+        a.feed(5,(100,300,False),0)
+        self.assertTrue(a.feed(5,(100,300,False),.4))
+        a.mark_success(5,(100,300,False))
+        self.assertFalse(a.feed(5,(100,300,False),3))
+        self.assertFalse(a.feed(5,(200,300,False),3.2))
+        self.assertFalse(a.matches(5,(100,300,False)))
+        a.mark_success(5,(100,300,False))
+        self.assertTrue(a.feed(5,(200,300,False),3.6))
+        self.assertFalse(a.matches(6,(200,300,False)))
 
     def test_titulo_sem_adivinhacao(self):
         self.assertEqual(title_key('Ouyos - Aoeuam',self.base),'ouyosaoeuam')
@@ -67,6 +80,30 @@ class AvalonAuto(unittest.TestCase):
             self.assertEqual(av.safe_image(a.path(key)).size,(1000,800))
             self.assertEqual(av.Archive(d).local[key]['captures'],3)
 
+    def test_automatic_reopen_is_write_once(self):
+        with TemporaryDirectory() as d:
+            a=av.Archive(d)
+            original=Image.new('RGB',(640,420),(50,60,70))
+            key,created=a.save_first('Novo-Mapa',original)
+            self.assertTrue(created)
+            png=a.path(key).read_bytes();index=a.index.read_bytes()
+            for i in range(25):
+                current,replaced=a.save_first('Novo-Mapa',Image.new('RGB',(850,620),(i,0,0)))
+                self.assertEqual(current,key);self.assertFalse(replaced)
+            self.assertEqual(a.path(key).read_bytes(),png)
+            self.assertEqual(a.index.read_bytes(),index)
+
+    def test_draft_deduplication_and_different_name(self):
+        with TemporaryDirectory() as d:
+            drafts=Drafts(d);image=Image.new('RGB',(640,420),(50,60,70))
+            key,created=drafts.add_unique(image,'Novo-Mapa')
+            self.assertTrue(created)
+            for _ in range(20):self.assertEqual(drafts.add_unique(image,'Novo-Mapa'),(key,False))
+            self.assertEqual(len(drafts.keys()),1)
+            self.assertTrue(drafts.add_unique(image,'Outro-Mapa')[1])
+            self.assertEqual(len(drafts.keys()),2)
+            self.assertFalse(drafts.add_unique(image,'')[1])
+
     def test_pendentes(self):
         with TemporaryDirectory() as d:
             drafts=Drafts(d)
@@ -79,7 +116,7 @@ class AvalonAuto(unittest.TestCase):
     def test_biblioteca_400_retomavel(self):
         buf=BytesIO();Image.new('RGB',(20,15),(50,90,120)).save(buf,format='WEBP');raw=buf.getvalue()
         progress=Mock()
-        def fetch(row,cache_path=None):
+        def fetch(row,cache_path=None,timeout=8):
             self.assertIsNotNone(cache_path)
             av.atomic_write(cache_path,lambda p:p.write_bytes(raw))
             return av.safe_image(BytesIO(raw))
