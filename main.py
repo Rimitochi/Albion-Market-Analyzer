@@ -3138,7 +3138,7 @@ class App(tk.Tk):
         def work():
             try:self.auto_chest_queue.put(('saved',0,srv,ama_last_chest(srv)))
             except Exception as ex:self.auto_chest_queue.put(('saved_error',0,srv,str(ex)))
-        threading.Thread(target=work,daemon=True).start()
+        self.start_local_ui_job(work)
     def auto_chest_refresh(self,force=False):
         if self.auto_chest_busy:return
         srv=self.cfg['servidor'];snap=self.auto_chest_snapshot(srv);method=self.chest_method.get();cfg=dict(self.cfg);prices=getattr(self,'last_prices',{}) if getattr(self,'last_cfg',{}).get('servidor')==srv else {}
@@ -3177,7 +3177,7 @@ class App(tk.Tk):
                 rows.sort(key=lambda row:row[0].casefold())
                 self.auto_chest_queue.put(('view',gen,srv,rows))
             except Exception as ex:self.auto_chest_queue.put(('error',gen,srv,str(ex)))
-        threading.Thread(target=work,daemon=True).start()
+        self.start_local_ui_job(work)
     def retry_chest_quotes(self):
         if self.auto_chest_query():
             self.auto_query_retry_at=0
@@ -3255,7 +3255,7 @@ class App(tk.Tk):
                     else:profit_text='Destino planejado sem cotação válida para o lote. Nenhum lucro presumido.'
                 self.messages.put(('purchase_view',(sig,rows,text,profit_text,None)))
             except Exception as exc:self.messages.put(('purchase_view',(sig,[],None,None,str(exc))))
-        threading.Thread(target=work,daemon=True).start()
+        self.start_local_ui_job(work)
 
     def apply_purchase_view(self,data):
         self._purchase_loading=False
@@ -3379,6 +3379,13 @@ class App(tk.Tk):
             self._system_api_busy=False;self.system_api_result.set(txt)
         threading.Thread(target=work,daemon=True).start();self.after(150,poll)
 
+    def start_local_ui_job(self,work):
+        # These workers perform local, finite reads/formatting only. Keep their
+        # handles so a normal exit can let SQLite release its file handles.
+        jobs=[t for t in self.__dict__.get('_local_ui_jobs',[]) if t.is_alive()]
+        worker=threading.Thread(target=work,daemon=True)
+        jobs.append(worker);self._local_ui_jobs=jobs;worker.start()
+
     def close(self):
         if getattr(self,'_update_installing',False):return
         if hasattr(self,'update_panel'):
@@ -3388,7 +3395,16 @@ class App(tk.Tk):
         if hasattr(self,'fame_panel'):self.fame_panel.shutdown()
         if self.__dict__.get('_filter_cancel',None) is not None:self._filter_cancel.set()
         if self.__dict__.get('_snapshot_cancel') is not None:self._snapshot_cancel.set()
-        self.capture.stop();_CANCEL.set();self.icon_pool.shutdown(wait=False,cancel_futures=True);self.destroy()
+        self.capture.stop();_CANCEL.set();self.icon_pool.shutdown(wait=False,cancel_futures=True)
+        # Coordinate finite local reads before destroying Tk. Do not wait
+        # indefinitely for I/O or for external HTTP requests.
+        end=time.monotonic()+1.5
+        for job in self.__dict__.get('_local_ui_jobs',[]):
+            if job.is_alive():job.join(max(0.,end-time.monotonic()))
+        for ident in self.tk.splitlist(self.tk.call('after','info')):
+            try:self.after_cancel(ident)
+            except tk.TclError:pass
+        self.destroy()
     def confirm_capture(self):
         city=self.capture_city.get();self.capture.set_context(self.cfg['servidor'],city if city in CITIES else None);self.capture.start()
     def pause_capture(self):
@@ -4329,7 +4345,7 @@ class App(tk.Tk):
             def work():
                 try:city_jobs.put((seq,city_comparison(cfg,uid,quality,latest),None))
                 except Exception as ex:city_jobs.put((seq,None,str(ex)))
-            threading.Thread(target=work,daemon=True).start()
+            self.start_local_ui_job(work)
             self.after(80,poll_city)
         def poll_city():
             if not ct.winfo_exists():return

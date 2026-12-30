@@ -184,7 +184,7 @@ class History:
                 summary=f"{server.upper()}  •  Todas as operações  |  Entradas líquidas {fmt(income)}  |  Saídas {fmt(cost)}  |  Saldo {fmt(income-cost)}"+(f"  •  Parcial, {missing} sem preço" if missing else '')
                 self._refresh_queue.put((gen,server,data,tables,summary,None))
             except Exception as exc:self._refresh_queue.put((gen,server,[],{},'',str(exc)))
-        threading.Thread(target=work,daemon=True).start()
+        self.app.start_local_ui_job(work)
         self.app.after(60,self._poll_refresh)
 
     def _poll_refresh(self):
