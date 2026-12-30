@@ -207,3 +207,12 @@ detalhes de uma operação abertos; se o ID não for reconhecido, somente a
 associação contextual anterior de item único pode ser usada (sem inventar preço).
 A captura depende da cidade confirmada, da identificação da oferta e da resposta
 de sucesso; mensagens não decodificadas não geram compras presumidas.
+
+
+### Estabilidade (regressão desde Auto 18)
+
+- A última análise salva continua compatível com a base antiga: leitura incremental e cancelável, evitando descompactar todo o JSON gigante na memória.
+- A lista de mercado anterior permanece enquanto uma atualização consulta, calcula, valida e salva os resultados; a lista final é publicada uma única vez.
+- **Recalcular ao vivo (opcional)** vem desligado nesta revisão. Preços, compras e baús continuam sendo capturados e armazenados normalmente; Atualizar preços usa esses dados. Quando ativado, o recálculo fica limitado para não disputar processamento com a atualização e os filtros.
+- Captura com o ciclo limitado da Auto 18, comandos de captura e consultas ao histórico sem bloquear o Tk. As comparações de baú são renderizadas somente quando a aba está aberta.
+- Falhas na fila principal não interrompem os próximos eventos. Consulte Diagnóstico para verificar atrasos e erros de interface. Nenhuma tabela de compras, vendas, preços, mapas ou fama é removida.

@@ -713,16 +713,18 @@ def archive_quotes(cfg,ids,quotes,sources=None,found_sources=None):
         if ts is not None:saved.append((server,uid,city,field,stamp,ts,value,source))
         elif stamp is None and field!='history':undated.append((server,uid,city,field,value,source))
     found={}
-    for offset in range(0,len(saved),3000):
-        chunk=saved[offset:offset+3000]
-        with _CACHE_LOCK,db_session() as db:
-            hist.prices(db,((a,b,c,1,d,g,f,h) for a,b,c,d,e,f,g,h in chunk))
-            db.executemany("INSERT INTO last_quotes(server,uid,city,field,stamp,ts,price) VALUES (?,?,?,?,?,?,?) ON CONFLICT(server,uid,city,field) DO UPDATE SET stamp=excluded.stamp,ts=excluded.ts,price=excluded.price WHERE excluded.ts>last_quotes.ts OR (excluded.ts=last_quotes.ts AND ((excluded.field='sell_price_min' AND excluded.price>last_quotes.price) OR (excluded.field<>'sell_price_min' AND excluded.price<last_quotes.price)))",[r[:7] for r in chunk])
-            # Source is tied to the exact selected observation, not the last HTTP request.
-            db.executemany("INSERT INTO quote_origins SELECT ?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM last_quotes WHERE server=? AND uid=? AND city=? AND field=? AND stamp=? AND price=?) ON CONFLICT(server,uid,city,field) DO UPDATE SET stamp=excluded.stamp,price=excluded.price,source=excluded.source WHERE quote_origins.stamp<>excluded.stamp OR quote_origins.price<>excluded.price",[(a,b,c,d,e,g,h,a,b,c,d,e,g) for a,b,c,d,e,f,g,h in chunk])
-    for offset in range(0,len(undated),3000):
-        with _CACHE_LOCK,db_session() as db:
-            db.executemany('INSERT OR IGNORE INTO undated_quotes VALUES (?,?,?,?,?,?)',undated[offset:offset+3000])
+    if saved or undated:
+        with db_session() as db:
+            for offset in range(0,len(saved),3000):
+                chunk=saved[offset:offset+3000]
+                with _CACHE_LOCK,db:
+                    hist.prices(db,((a,b,c,1,d,g,f,h) for a,b,c,d,e,f,g,h in chunk))
+                    db.executemany("INSERT INTO last_quotes(server,uid,city,field,stamp,ts,price) VALUES (?,?,?,?,?,?,?) ON CONFLICT(server,uid,city,field) DO UPDATE SET stamp=excluded.stamp,ts=excluded.ts,price=excluded.price WHERE excluded.ts>last_quotes.ts OR (excluded.ts=last_quotes.ts AND ((excluded.field='sell_price_min' AND excluded.price>last_quotes.price) OR (excluded.field<>'sell_price_min' AND excluded.price<last_quotes.price)))",[r[:7] for r in chunk])
+                    # Source is tied to the exact selected observation, not the last HTTP request.
+                    db.executemany("INSERT INTO quote_origins SELECT ?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM last_quotes WHERE server=? AND uid=? AND city=? AND field=? AND stamp=? AND price=?) ON CONFLICT(server,uid,city,field) DO UPDATE SET stamp=excluded.stamp,price=excluded.price,source=excluded.source WHERE quote_origins.stamp<>excluded.stamp OR quote_origins.price<>excluded.price",[(a,b,c,d,e,g,h,a,b,c,d,e,g) for a,b,c,d,e,f,g,h in chunk])
+            for offset in range(0,len(undated),3000):
+                with _CACHE_LOCK,db:
+                    db.executemany('INSERT OR IGNORE INTO undated_quotes VALUES (?,?,?,?,?,?)',undated[offset:offset+3000])
     with db_session() as db:
         ids=list(ids)
         for i in range(0,len(ids),500):
@@ -936,11 +938,13 @@ def save_quality_prices(cfg,ids,rows):
         for f in LOCAL_FIELDS:
             p=positive_number(e.get(f));stamp=e.get(f+'_date');ts=quote_timestamp(stamp)
             if p and ts is not None:records.append((cfg['servidor'],uid,city,q,f,p,stamp,ts,e.get('_source','AODP')))
-    for offset in range(0,len(records),3000):
-        chunk=records[offset:offset+3000]
-        with _CACHE_LOCK,db_session() as db:
-            hist.prices(db,((a,b,c,q,k,p,t,z) for a,b,c,q,k,p,stamp,t,z in chunk))
-            db.executemany("INSERT INTO ama_quality_quotes VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(server,uid,city,quality,field) DO UPDATE SET price=excluded.price,stamp=excluded.stamp,ts=excluded.ts,source=excluded.source WHERE excluded.ts>ama_quality_quotes.ts OR (excluded.ts=ama_quality_quotes.ts AND ((excluded.field='sell_price_min' AND excluded.price>ama_quality_quotes.price) OR (excluded.field='buy_price_max' AND excluded.price<ama_quality_quotes.price)))",chunk)
+    if records:
+        with db_session() as db:
+            for offset in range(0,len(records),3000):
+                chunk=records[offset:offset+3000]
+                with _CACHE_LOCK,db:
+                    hist.prices(db,((a,b,c,q,k,p,t,z) for a,b,c,q,k,p,stamp,t,z in chunk))
+                    db.executemany("INSERT INTO ama_quality_quotes VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(server,uid,city,quality,field) DO UPDATE SET price=excluded.price,stamp=excluded.stamp,ts=excluded.ts,source=excluded.source WHERE excluded.ts>ama_quality_quotes.ts OR (excluded.ts=ama_quality_quotes.ts AND ((excluded.field='sell_price_min' AND excluded.price>ama_quality_quotes.price) OR (excluded.field='buy_price_max' AND excluded.price<ama_quality_quotes.price)))",chunk)
 
 
 def quality_records(cfg,uid=None,ids=None):
@@ -1529,7 +1533,7 @@ class IntegratedCapture:
     def stop(self):self.stop_event.set()
     def run(self):
         try:
-            from scapy.all import AsyncSniffer, UDP, IP, IPv6, conf, get_working_ifaces
+            from scapy.all import sniff, UDP, IP, IPv6, conf, get_working_ifaces
             if sys.platform=='win32':conf.use_pcap=True
             if sys.platform=='win32' and not conf.use_pcap:raise RuntimeError('Npcap não encontrado')
             ifaces=[i for i in get_working_ifaces() if 'loopback' not in str(i).lower()]
@@ -1564,17 +1568,14 @@ class IntegratedCapture:
                 except Exception as ex:
                     with self.lock:self.status='Erro local: '+str(ex)[:140]
             with self.lock:self.status='Escutando UDP 5056; identificação automática de cidade'
-            # Keep Npcap sockets open; recreating every interface every second
-            # wastes CPU, causes gaps and competes with the market worker.
-            ready=threading.Event()
-            sniffer=AsyncSniffer(iface=ifaces,filter='udp port 5056',store=False,prn=packet,started_callback=ready.set)
-            sniffer.start()
-            while sniffer.thread.is_alive():
-                if self.stop_event.wait(.25) and ready.is_set():
-                    if sniffer.running:sniffer.stop(join=True)
-                    break
-                if self.stop_event.is_set() and not ready.is_set():ready.wait(.10)
-            sniffer.join()
+            # Restore the bounded capture loop used by Auto18. Closing the
+            # capture has a bounded wait and doesn't leave a nested sniffer alive.
+            while not self.stop_event.is_set():
+                if not self.enabled:
+                    self.stop_event.wait(.3);continue
+                sniff(iface=ifaces,filter='udp port 5056',store=False,prn=packet,timeout=1)
+                # Give the OS/UI time even when many interfaces are busy.
+                self.stop_event.wait(.05)
             with self.lock:self.status='Captura parada'
         except ModuleNotFoundError as ex:
             with self.lock:
@@ -1962,11 +1963,13 @@ def attach_quality_prices(cfg,prices,ids,history_rows=None,local_snapshot=None):
             entry['flow']=flow
             entry['volume']=flow['avg']
             refs_history[q,k]=flow['median']
-    for offset in range(0,len(saved_history),3000):
-        chunk=saved_history[offset:offset+3000]
-        with _CACHE_LOCK,db_session() as db:
-            hist.prices(db,((a,b,c,q,k,p,t,z) for a,b,c,q,k,p,stamp,t,z in chunk))
-            db.executemany('INSERT INTO ama_quality_quotes VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(server,uid,city,quality,field) DO UPDATE SET price=excluded.price,stamp=excluded.stamp,ts=excluded.ts,source=excluded.source WHERE excluded.ts>ama_quality_quotes.ts',chunk)
+    if saved_history:
+        with db_session() as db:
+            for offset in range(0,len(saved_history),3000):
+                chunk=saved_history[offset:offset+3000]
+                with _CACHE_LOCK,db:
+                    hist.prices(db,((a,b,c,q,k,p,t,z) for a,b,c,q,k,p,stamp,t,z in chunk))
+                    db.executemany('INSERT INTO ama_quality_quotes VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(server,uid,city,quality,field) DO UPDATE SET price=excluded.price,stamp=excluded.stamp,ts=excluded.ts,source=excluded.source WHERE excluded.ts>ama_quality_quotes.ts',chunk)
     for q,entries in byq.items():
         for k,entry in entries.items():
             for f in LOCAL_FIELDS:
@@ -2208,9 +2211,100 @@ def snapshot_write(rows,previous,n,skipped,warnings,names,prices,cfg,volumes=Non
     blob=pack_snapshot(payload)
     with _CACHE_LOCK,db_session() as db:db.execute('INSERT OR REPLACE INTO snapshots VALUES (?,?)',('full_v517',blob))
 
-def snapshot_read():
+def unpack_snapshot(blob,cancel=None,chunk_size=256*1024):
+    """Read the old full_v517 format without allocating its uncompressed JSON.
+    Small zlib blocks and per-entry decoding keep the GUI schedulable and
+    allow a new update to interrupt a pending startup restore.
+    """
+    import codecs
+    def blocks():
+        decompressor=zlib.decompressobj();utf8=codecs.getincrementaldecoder('utf-8')()
+        for pos in range(0,len(blob),65536):
+            part=blob[pos:pos+65536]
+            while part:
+                out=decompressor.decompress(part,chunk_size)
+                part=decompressor.unconsumed_tail
+                if out:yield utf8.decode(out)
+        # Drain any buffered bytes even when the final compressed chunk was consumed.
+        while True:
+            out=decompressor.decompress(b'',chunk_size)
+            if not out:break
+            yield utf8.decode(out)
+        if not decompressor.eof:raise ValueError('Snapshot truncado')
+        tail=utf8.decode(decompressor.flush(),final=True)
+        if tail:yield tail
+    class StopRestore(Exception):pass
+    stream=iter(blocks());doc='';pos=0;finished=False;keys={}
+    decoder=json.JSONDecoder(object_pairs_hook=lambda pairs:{keys.setdefault(k,k):v for k,v in pairs})
+    def fill():
+        nonlocal doc,pos,finished
+        if cancel is not None and cancel.is_set():raise StopRestore()
+        if finished:return False
+        # Consumed text can be released at every refill, not kept until the end.
+        doc=doc[pos:];pos=0
+        try:doc+=next(stream);return True
+        except StopIteration:finished=True;return False
+    def peek():
+        nonlocal pos
+        while True:
+            while pos<len(doc) and doc[pos] in ' \r\n\t':pos+=1
+            if pos<len(doc):return doc[pos]
+            if not fill():return ''
+    def take(ch):
+        nonlocal pos
+        if peek()!=ch:raise ValueError('Snapshot inválido')
+        pos+=1
+    def value():
+        nonlocal pos
+        peek()
+        while True:
+            try:
+                result,end=decoder.raw_decode(doc,pos)
+                # A number at a chunk boundary may be incomplete; retry until
+                # the following delimiter is visible.
+                if end<len(doc) and doc[end] in ' \r\n\t,]}:':
+                    pos=end;return result
+                if finished and end==len(doc):
+                    pos=end;return result
+            except json.JSONDecodeError:
+                if finished:raise
+            if not fill() and finished:
+                result,end=decoder.raw_decode(doc,pos)
+                pos=end;return result
+    try:
+        take('{');data={};first=True
+        while peek()!='}':
+            if not first:take(',')
+            first=False;key=value();take(':')
+            if key in ('rows','prices','volumes') and peek()=='[':
+                values=[];take('[');last_uid=None;strings={}
+                while peek()!=']':
+                    if values:take(',')
+                    if len(values)%128==0 and cancel is not None and cancel.is_set():return None
+                    item=value()
+                    if key=='rows' and isinstance(item,dict):
+                        uid=item.get('uid')
+                        if uid!=last_uid:strings={};last_uid=uid
+                        for field in ('detail','validation','rationale'):
+                            val=item.get(field)
+                            if isinstance(val,str):item[field]=strings.setdefault(val,val)
+                    values.append(item)
+                take(']');data[key]=values
+            elif key=='previous' and peek()=='{':
+                previous={};take('{');initial=True
+                while peek()!='}':
+                    if not initial:take(',')
+                    initial=False;k=value();take(':');previous[k]=value()
+                take('}');data[key]=previous
+            else:data[key]=value()
+        take('}')
+        if peek():raise ValueError('Snapshot inválido')
+        return data
+    except StopRestore:return None
+
+def snapshot_read(cancel=None):
     with db_session() as db:row=db.execute("SELECT data FROM snapshots WHERE name='full_v517'").fetchone()
-    return unpacked(row[0]) if row else None
+    return unpack_snapshot(row[0],cancel) if row else None
 
 def rrr(cfg,r,city,focus):
     family=production_family(r['cat'])
@@ -2967,17 +3061,28 @@ class MarketView:
                 if i%512==0 and cancel is not None and cancel.is_set():return None
                 if all(rule.allows(self.sheet_labels(r,k),k) for k,rule in rules):rows.append(r)
         else:rows=base_rows.copy()
+        if cancel is not None and cancel.is_set():return None
         if unique_routes:
             best={}
-            for r in rows:
+            for i,r in enumerate(rows):
+                if i%512==0 and cancel is not None and cancel.is_set():return None
                 token=(r['uid'],r.get('quality',1))
                 if token not in best or dm.priority(r)>dm.priority(best[token]):best[token]=r
             rows=list(best.values())
+        if cancel is not None and cancel.is_set():return None
         if sheet.order:rows=sheet.sort(rows)
         elif sort=='Oportunidades':rows.sort(key=dm.priority,reverse=True)
         elif sort=='Nome':rows.sort(key=lambda r:labels[r['uid']])
         else:rows.sort(key=lambda r:r.get(key) if r.get(key) is not None else -math.inf,reverse=True)
         return base_rows,rows,sum(r.get('depth_report') is not None for r in rows)
+
+def market_ui_meta(rows):
+    reps={};observed=0
+    for r in rows:
+        uid=r['uid'];cat=r['cat']
+        if uid.startswith('T4_') and not enchant_level(uid):reps.setdefault(cat,uid)
+        observed+=r.get('depth_report') is not None
+    return reps,observed
 
 class App(tk.Tk):
     def __init__(self):
@@ -3088,7 +3193,7 @@ class App(tk.Tk):
         capturebar=ttk.Frame(self.page);capturebar.pack(fill='x',before=control,pady=2)
         ttk.Label(capturebar,text='Cidade / mercado:').pack(side='left');self.capture_selector=ttk.Combobox(capturebar,textvariable=self.capture_city,values=['Automática']+CITIES,state='readonly',width=19);self.capture_selector.pack(side='left',padx=4);self.capture_selector.bind('<<ComboboxSelected>>',lambda e:self.confirm_capture())
         self.capture_toggle=ttk.Button(capturebar,text='Pausar',command=self.toggle_capture);self.capture_toggle.pack(side='left',padx=3);ttk.Button(capturebar,text='Registros locais',command=self.show_local).pack(side='left',padx=3)
-        self.live_enabled=tk.BooleanVar(value=True);ttk.Checkbutton(capturebar,text='Recalcular ao vivo',variable=self.live_enabled).pack(side='left',padx=6)
+        self.live_enabled=tk.BooleanVar(value=False);ttk.Checkbutton(capturebar,text='Recalcular ao vivo (opcional)',variable=self.live_enabled).pack(side='left',padx=6)
         ttk.Label(self.page,textvariable=self.capture_status,wraplength=1050).pack(fill='x',before=control,pady=(0,3));self.after(700,self.capture.start);self.after(1500,self.capture_tick)
         from types import SimpleNamespace
         api=SimpleNamespace(db_session=db_session, CITIES=CITIES, CITY_LABEL=CITY_LABEL, UI_FONT=UI_FONT,
@@ -3307,15 +3412,15 @@ class App(tk.Tk):
             for i,(_,n,row,info) in enumerate(value):
                 iid=self.chest_tree.insert('','end',values=row,tags=('odd' if i%2 else 'even',));self.chest_details[iid]=info
             self.show_chest_row()
-        if self.auto_chest_repaint and not self.auto_chest_busy:
+        if self.auto_page=='Baú' and self.auto_chest_repaint and not self.auto_chest_busy:
             self.auto_chest_repaint=False;self.auto_chest_refresh(True)
         now=time.monotonic();changed=rev!=self.auto_last_rev;self.auto_last_rev=rev
         if (changed or now>=self._chest_read_due) and not self._chest_read_busy:
-            self._chest_read_due=now+5;self.read_chest_async(self.cfg['servidor'])
+            self._chest_read_due=now+30;self.read_chest_async(self.cfg['servidor'])
         if changed or now-self.auto_last_refresh>=5:
             self.auto_last_refresh=now
             snap=self.auto_chest_snapshot(self.cfg['servidor'])
-            self.auto_chest_refresh(force=False)
+            if self.auto_page=='Baú':self.auto_chest_refresh(force=False)
             if snap and snap[2]>=self.auto_started_at and any(u for u,i,q,n in snap[3]):
                 sig=(self.cfg['servidor'],snap[1],snap[2])
                 if sig!=self.auto_query_seen and now>=self.auto_query_retry_at and self.auto_chest_query(snap):self.auto_query_seen=sig
@@ -3339,7 +3444,12 @@ class App(tk.Tk):
         ttk.Label(page,textvariable=self.system_api_result,wraplength=900).pack(fill='x',pady=6)
         self._system_diag_busy=False;self._system_api_busy=False
     def copy_action_report(self):
-        self.clipboard_clear();self.clipboard_append(self.capture.action_report());self.system_api_result.set('Diagnóstico copiado. Nenhum arquivo criado.')
+        if self.__dict__.get('_action_copy_busy',False):return
+        self._action_copy_busy=True;capture=self.capture;messages=self.messages
+        def work():
+            try:messages.put(('action_report',capture.action_report()))
+            except Exception as ex:messages.put(('action_report_error',str(ex)))
+        self.start_local_ui_job(work)
     def refresh_system_diagnostics(self):
         if self._system_diag_busy:return
         self._system_diag_busy=True
@@ -3354,6 +3464,10 @@ class App(tk.Tk):
                     lines+=['Banco SQLite: acesso local OK']
                 except Exception as ex:lines+=['Banco SQLite: falha — '+str(ex)]
                 status,packets,n,last,rejected,enc=self.capture.snapshot()
+                ui_log=ROOT/'ama_ui_errors.log'
+                if ui_log.exists():
+                    with ui_log.open('rb') as file:
+                        file.seek(max(0,ui_log.stat().st_size-2000));lines+=['','Últimos erros da interface:',file.read().decode('utf-8','replace')]
                 lines+=['',timing,'','Captura AMA: '+status,f'Pacotes recebidos: {packets} | Ofertas processadas: {n}',f'Rejeitadas: {rejected} | Mensagens cifradas: {enc}', 'Última oferta: '+(datetime.fromtimestamp(last).strftime('%d/%m/%Y %H:%M:%S') if last else 'nenhuma nesta sessão'), '', 'Se os pacotes aumentam mas as ofertas não, atravesse um portal para identificar a cidade e consulte o mercado. A captura não lê mensagens cifradas.','A coleta automática de baús e compras ainda não foi validada.','',self.capture.action_report()]
             except Exception as ex:lines=['Falha no diagnóstico: '+str(ex)]
             result.put('\n'.join(lines))
@@ -3404,38 +3518,61 @@ class App(tk.Tk):
             try:self.after_cancel(ident)
             except tk.TclError:pass
         self.destroy()
+    def request_capture_control(self,action,*args):
+        # Capture may be holding its mutex while committing a confirmed trade.
+        # Never wait for that mutex in a Tk callback; process commands in order.
+        commands=self.__dict__.get('_capture_commands')
+        if commands is None:commands=self._capture_commands=queue.Queue()
+        if action is not None:commands.put((action,args))
+        if self.__dict__.get('_capture_control_busy',False):return
+        self._capture_control_busy=True
+        capture=self.capture;messages=self.messages
+        def work():
+            try:
+                while True:
+                    try:fn,values=commands.get_nowait()
+                    except queue.Empty:break
+                    getattr(capture,fn)(*values)
+                    if fn=='set_context' or (fn=='set_enabled' and values[0]):capture.start()
+            except Exception as ex:messages.put(('capture_control_error',str(ex)))
+            finally:messages.put(('capture_control_done',None))
+        self.start_local_ui_job(work)
+
     def confirm_capture(self):
-        city=self.capture_city.get();self.capture.set_context(self.cfg['servidor'],city if city in CITIES else None);self.capture.start()
+        city=self.capture_city.get();self.request_capture_control('set_context',self.cfg['servidor'],city if city in CITIES else None)
     def pause_capture(self):
-        self.capture.set_enabled(False);self.capture_city.set('Automática');self.capture_toggle.configure(text='Retomar')
+        self.request_capture_control('set_enabled',False);self._capture_enabled_ui=False;self.capture_city.set('Automática');self.capture_toggle.configure(text='Retomar')
     def toggle_capture(self):
-        _,_,enabled=self.capture.location_snapshot()
-        if enabled:self.pause_capture()
-        else:self.capture.set_enabled(True);self.capture_city.set('Automática');self.capture.start();self.capture_toggle.configure(text='Pausar')
+        if self.__dict__.get('_capture_enabled_ui',True):self.pause_capture()
+        else:
+            self.request_capture_control('set_enabled',True);self._capture_enabled_ui=True;self.capture_city.set('Automática');self.capture_toggle.configure(text='Pausar')
     def capture_tick(self):
-        if getattr(self,'_update_installing',False):
-            self.after(1500,self.capture_tick);return
+        try:self._capture_tick()
+        except Exception:self.record_ui_error('Captura / interface')
+        finally:self.after(1500,self.capture_tick)
+
+    def _capture_tick(self):
+        if getattr(self,'_update_installing',False):return
         frame=self.capture.ui_snapshot(self.cfg['servidor'])
-        if frame is None:
-            self.after(1500,self.capture_tick);return
+        if frame is None:return
         ctx,source,enabled,status,packets,n,last,rejected,enc,unique,changes,rev,revision,chest_state,candidate=frame
         city=ctx[1] if ctx else 'Automática'
         if self.capture_city.get()!=city:self.capture_city.set(city)
-        self.capture_toggle.configure(text='Pausar' if enabled else 'Retomar')
+        if not self.__dict__.get('_capture_control_busy',False):
+            self._capture_enabled_ui=enabled;self.capture_toggle.configure(text='Pausar' if enabled else 'Retomar')
         label=ctx[0]+' / '+CITY_LABEL.get(ctx[1],ctx[1]) if ctx else 'Sem cidade identificada'
         self.capture_status.set(f'{label} • {source} | {packets} pacotes | {n} ofertas | {unique} itens únicos | {rejected} ignoradas | {enc} mensagens cifradas | '+status)
         self.local_pending.update(changes)
         if self.local_pending and self.last_volumes is None and not self.running:self.freshness.set('Captura salva • faça uma atualização completa para iniciar recálculos ao vivo')
         try:self.auto_tick(rev,revision,chest_state,candidate)
         except Exception as ex:self.chest_status.set('Acompanhamento indisponível: '+str(ex)[:140])
-        if self.live_enabled.get() and self.auto_page in ('Mercado','Detalhes') and self.state()!='iconic' and not self.running and not self.local_running and not getattr(self,'auto_query_busy',False) and not getattr(self,'depth_running',False) and self.quantity_editor is None and self.last_volumes is not None and self.rows and getattr(self,'last_cfg',{}).get('servidor')==self.cfg['servidor'] and time.monotonic()-self.live_last>=12:
-            if self.local_pending or self.live_seed or time.monotonic()-self.live_last>=60:self.start_local_refresh()
-        self.after(1500,self.capture_tick)
+        if self.live_enabled.get() and self.auto_page in ('Mercado','Detalhes') and self.state()!='iconic' and not self.running and not self.local_running and not getattr(self,'auto_query_busy',False) and not getattr(self,'depth_running',False) and self.quantity_editor is None and self.last_volumes is not None and self.rows and getattr(self,'last_cfg',{}).get('servidor')==self.cfg['servidor'] and not self.__dict__.get('_filter_running',False) and time.monotonic()-self.live_last>=30:
+            if self.local_pending or self.live_seed or time.monotonic()-self.live_last>=180:self.start_local_refresh()
     def start_local_refresh(self):
         self.local_running=True;self.live_last=time.monotonic();changed=set(self.local_pending);self.local_pending.clear();seed=self.live_seed;self.live_seed=False
         cfg=dict(self.last_cfg);prices=self.last_prices;vols=self.last_volumes
         old_rows=self.rows;old_previous=self.previous
-        check_expiry=seed or time.monotonic()-self.live_expired_at>=60
+        check_expiry=seed or time.monotonic()-self.live_expired_at>=180
         if check_expiry:self.live_expired_at=time.monotonic()
         def work():
             try:
@@ -3900,7 +4037,7 @@ class App(tk.Tk):
             if not 0<c['idade_max_ofertas_horas']<=168:raise ValueError('Idade máxima das ofertas: maior que zero e até 168 horas.')
             if not 0<=c['auto_orderbook_items']<=100 or c['auto_orderbook_items']!=int(c['auto_orderbook_items']):raise ValueError('Validação automática: informe um inteiro de 0 a 100.')
             if max(c['imposto_premium'],c['imposto_sem_premium'])+c['taxa_ordem']>=100:raise ValueError('Taxas inválidas')
-            if c['servidor']!=self.cfg['servidor']:self.capture.configure_region(c['servidor'])
+            if c['servidor']!=self.cfg['servidor']:self.request_capture_control('configure_region',c['servidor'])
             save(CONFIG,c);self.cfg=c
             for k,v in self.vars.items():
                 if k!='servidor' and not isinstance(v,tk.BooleanVar):v.set(str(c[k]))
@@ -3920,7 +4057,7 @@ class App(tk.Tk):
                     try:catalog()
                     except Exception:pass
                 if cancel.is_set():return
-                data=snapshot_read()
+                data=snapshot_read(cancel)
                 if data and not cancel.is_set():
                     now=time.time()
                     for i,row in enumerate(data['rows']):
@@ -3930,7 +4067,8 @@ class App(tk.Tk):
                             dm.assess(row,data['cfg'],now)
                     data['price_map']={(u,c):v for u,c,v in data.pop('prices')}
                     volumes=data.pop('volumes',None);data['volume_map']={(u,c):v for u,c,v in volumes} if volumes is not None else None
-                    self.messages.put(('snapshot',data))
+                    data['ui_meta']=market_ui_meta(data['rows'])
+                    if not cancel.is_set():self.messages.put(('snapshot',data))
             except Exception:pass  # cache opcional; não impede abrir o programa
         threading.Thread(target=work,daemon=True).start()
     def cancel_update(self):
@@ -3972,18 +4110,17 @@ class App(tk.Tk):
                 progress('Calculando todas as receitas e qualidades…')
                 rows=analyze(cfg,recipes,p,v,progress,targets);check_cancel()
                 old=load(HISTORY,{});context=json.dumps({'engine':'5.1.7','config':cfg},sort_keys=True)
-                previous={r['key']:old['items'][r['key']] for r in rows if r['key'] in old.get('items',{}) and old.get('bases',{}).get(r['key'])==r.get('depth')} if old.get('context')==context else {}
-                # A interface recebe cópias antes de validar o livro. Só os dicts
-                # externos são alterados pela validação; planos e detalhes são imutáveis.
-                self.messages.put(('preview',(rows,previous,len(targets),skipped,w+name_warning,names,p,cfg,mode,v)))
-                rows=list(rows)
-                w+=automatic_depth(request_cfg,rows,p,progress,copy_selected=True);check_cancel()
+                # Keep the previous result interactive until the new analysis is
+                # ready. Avoid duplicate filtering, two live copies of the
+                # market list, and rendering during validation/snapshot writing.
+                progress('Validando ofertas; a lista anterior continua disponível…')
+                w+=automatic_depth(request_cfg,rows,p,progress);check_cancel()
                 previous={r['key']:old['items'][r['key']] for r in rows if r['key'] in old.get('items',{}) and old.get('bases',{}).get(r['key'])==r.get('depth')} if old.get('context')==context else {}
                 if mode!='Categoria atual':
                     save(HISTORY,{'context':context,'items':{r['key']:r['profit'] for r in rows if r['profit'] is not None},'bases':{r['key']:r.get('depth') for r in rows if r['profit'] is not None}})
                     try:snapshot_write(rows,previous,len(targets),skipped,w+name_warning,names,p,cfg,v)
                     except Exception as ex:w.append('Não foi possível salvar a última lista: '+str(ex))
-                self.messages.put(('done',(rows,previous,len(targets),skipped,w+name_warning,names,p,cfg,mode,v)))
+                self.messages.put(('done',(rows,previous,len(targets),skipped,w+name_warning,names,p,cfg,mode,v,market_ui_meta(rows))))
             except UpdateCancelled:self.messages.put(('cancelled',None))
             except Exception:self.messages.put(('error',traceback.format_exc()))
         threading.Thread(target=work,daemon=True).start()
@@ -3998,7 +4135,7 @@ class App(tk.Tk):
             if self.running:self._update_ui_peak=max(self._update_ui_peak,delay)
         latest=self._latest_progress
         if latest is not None and self.running and not _CANCEL.is_set() and self.status.get()!=latest:self.status.set(latest)
-        deadline=time.perf_counter()+.018
+        deadline=time.perf_counter()+.018;kind=None
         try:
             for _ in range(80):
                 if time.perf_counter()>=deadline:break
@@ -4009,6 +4146,16 @@ class App(tk.Tk):
                         if error:self.sheet_status.set('Filtro indisponível: '+error[:100])
                         else:self.apply_market_filter(gen,keep,result)
                     self.start_market_filter()
+                elif kind=='action_report':
+                    self._action_copy_busy=False;self.clipboard_clear();self.clipboard_append(data);self.system_api_result.set('Diagnóstico copiado. Nenhum arquivo criado.')
+                elif kind=='action_report_error':
+                    self._action_copy_busy=False;self.system_api_result.set('Diagnóstico indisponível: '+data[:150])
+                elif kind=='capture_control_done':
+                    self._capture_control_busy=False
+                    # A command may have been queued after the worker observed
+                    # an empty queue but before Tk received its completion.
+                    if not self._capture_commands.empty():self.request_capture_control(None)
+                elif kind=='capture_control_error':self.capture_status.set('Comando de captura indisponível: '+data[:150])
                 elif kind=='purchase_view':self.apply_purchase_view(data)
                 elif kind=='filter_choices':
                     seq,gen,key,title,x,y,options,error=data;self._choice_running=False
@@ -4019,6 +4166,7 @@ class App(tk.Tk):
                 elif kind=='snapshot':
                     if self.running or self.rows:continue
                     self.rows=data['rows'];self.previous=data['previous'];self.names=data['names'];self.last_prices=data['price_map'];self.last_cfg=data['cfg'];self.last_volumes=data['volume_map'];self.cached_view=True
+                    self._category_reps,_=data['ui_meta'];self._category_rep_owner=id(self.rows)
                     self.update_category_icons();self.refresh();self.freshness.set('Lista salva (não atual): '+data['stamp'][:16].replace('T',' ')+' UTC')
                 elif kind=='live_error':
                     self.local_running=False;self.local_pending.update(data[0]);self.live_last=time.monotonic()+15;self.status.set('Captura preservada; recálculo local indisponível: '+data[1][:100])
@@ -4045,8 +4193,8 @@ class App(tk.Tk):
                 elif kind=='cancelled':
                     self.finish_update();self.freshness.set('Lista anterior/parcial — atualização cancelada');self.status.set('Atualização cancelada; cache recebido preservado.')
                 elif kind in ('primary','preview','done'):
-                    self.rows,self.previous,n,skipped,w,self.names,self.last_prices,self.last_cfg,mode,self.last_volumes=data;self.cached_view=False
-                    if kind=='done' and hasattr(self,'_category_reps'):self._category_rep_owner=id(self.rows)
+                    self.rows,self.previous,n,skipped,w,self.names,self.last_prices,self.last_cfg,mode,self.last_volumes,meta=data;self.cached_view=False
+                    self._category_reps,observed=meta;self._category_rep_owner=id(self.rows)
                     self.update_category_icons()
                     if self.detail_row is not None:
                         match=next((r for r in self.rows if r['key']==self.detail_row['key']),None)
@@ -4059,11 +4207,26 @@ class App(tk.Tk):
                     elif kind=='preview':self.freshness.set('Prévia estimada — validando ofertas...')
                     else:
                         self.freshness.set(('Somente categoria • ' if mode=='Categoria atual' else '')+'Análise '+datetime.now().strftime('%H:%M')+(' • preços consultados; histórico '+('novo' if mode=='Completo' else 'em cache quando válido')))
-                        self.status.set(f'{n} produtos | {len(self.rows)} operações | {sum(r.get("depth_report") is not None for r in self.rows)} lotes observados | {skipped} receitas ignoradas | {len(w)} avisos')
+                        self.status.set(f'{n} produtos | {len(self.rows)} operações | {observed} lotes observados | {skipped} receitas ignoradas | {len(w)} avisos')
                         if w:
                             critical=[x for x in w if not x.startswith('Livro de ofertas:')]
-                            if critical:messagebox.showwarning('Dados parciais','\n'.join(critical[:5]))
+                            if critical:self.status.set(self.status.get()+' • Dados parciais; consulte Diagnóstico > Fontes.')
         except queue.Empty:pass
+        except Exception:
+            self.record_ui_error('Fila principal')
+            # A bad final result must not leave the update button locked.
+            if kind in ('done','error','cancelled') and self.running:self.finish_update()
+            self.status.set('Falha em uma operação da interface; detalhes no diagnóstico.')
+        finally:
+            self._schedule_market_poll(now,was_running)
+
+    def record_ui_error(self,stage):
+        try:
+            with open(ROOT/'ama_ui_errors.log','a',encoding='utf-8') as log:
+                log.write(datetime.now().isoformat(timespec='seconds')+' '+stage+'\n'+traceback.format_exc()+'\n')
+        except OSError:pass
+
+    def _schedule_market_poll(self,now,was_running):
         finished=time.perf_counter();duration=finished-now
         self._ui_peak=max(self._ui_peak,duration)
         if was_running or self.running:self._update_ui_peak=max(self._update_ui_peak,duration)

@@ -241,6 +241,11 @@ class FamePanel:
         if not hasattr(self, "add_button"):
             return
         blocked = self.busy or self.active is not None
+        # Hidden or idle windows need no periodic Tcl state writes.
+        signature=(self.busy,self.active is not None,self.active["mode"] if self.active else None,
+                   self.mode.get(),time.monotonic()>=self.earliest)
+        if signature==getattr(self,'_controls_signature',None):return
+        self._controls_signature=signature
         for widget, normal in self.fields:
             widget.configure(state="disabled" if blocked else normal)
         self.start_button.configure(state="disabled" if blocked else "normal")

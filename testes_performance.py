@@ -129,6 +129,62 @@ class Performance(unittest.TestCase):
         flag=threading.Event();flag.set()
         self.assertIsNone(view.filter(rows,params,{},None,flag))
 
+    def test_legacy_snapshot_streaming_and_cancellation(self):
+        from testes_filtros import sample
+        rows=[dict(sample(i),detail='Preço cotado — produção e refino '+str(i//40),
+                   flow={'counts':[None,1,2,3,4,5,6],'avg':3.12}) for i in range(2500)]
+        # Normal JSON representation, previously saved by Auto18 or Auto19+.
+        payload=dict(rows=rows,previous={'a':-1.23e17,'b':None,'c':0.000045},prices=[['T4_BAG','Martlock',{'a':1}]],
+                     volumes=None,n=len(rows),names={'T4_BAG':'Bolsa do mestre'},cfg=m.DEFAULT)
+        expected=json.loads(json.dumps(payload))
+        for blob in (m.packed(payload),m.pack_snapshot(payload)):
+            self.assertEqual(m.unpack_snapshot(blob,chunk_size=47),expected)
+            self.assertEqual(m.unpack_snapshot(blob),expected)
+        flag=threading.Event();flag.set()
+        self.assertIsNone(m.unpack_snapshot(m.packed(payload),flag))
+        with self.assertRaises(ValueError):m.unpack_snapshot(m.packed(payload)[:-3])
+
+    def test_large_snapshot_preserves_values_and_metadata(self):
+        from testes_filtros import sample
+        rows=[dict(sample(i),uid='T4_BAG_'+str(i//50),detail='Custo e venda • '*40) for i in range(65000)]
+        blob=m.pack_snapshot({'rows':rows,'previous':{'a':1},'prices':[],'volumes':None})
+        loaded=m.unpack_snapshot(blob)['rows']
+        self.assertEqual(len(loaded),65000)
+        self.assertEqual(loaded[0],json.loads(json.dumps(rows[0])))
+        self.assertEqual(loaded[-1],json.loads(json.dumps(rows[-1])))
+        reps,count=m.market_ui_meta(loaded)
+        self.assertEqual(reps,{'other':'T4_BAG_0'});self.assertEqual(count,0)
+        self.assertIs(loaded[0]['detail'],loaded[1]['detail'])
+
+    @unittest.skipUnless(sys.platform=='win32' or os.getenv('DISPLAY'),'Interface Tk')
+    def test_tk_recovers_delivery_and_capture_lock(self):
+        with tempfile.TemporaryDirectory() as d,patch.multiple(m,ROOT=Path(d),CONFIG=Path(d)/'config.json',CACHE_DB=Path(d)/'db'),patch.object(m.App,'request_tree_icon'),patch.object(m.App,'request_icon'),patch.object(m.IntegratedCapture,'start'),patch.object(m.App,'restore_snapshot'):
+            app=m.App();done=threading.Event()
+            try:
+                self.assertFalse(app.live_enabled.get()) # no full-market recalc when idle
+                with patch.object(app,'apply_purchase_view',side_effect=RuntimeError('synthetic callback')):
+                    app.messages.put(('purchase_view',None))
+                    app.messages.put(('status','recuperado'))
+                    end=time.monotonic()+3
+                    while time.monotonic()<end:
+                        app.update();time.sleep(.02)
+                        if app.status.get()=='recuperado':break
+                    self.assertEqual(app.status.get(),'recuperado')
+                self.assertTrue((Path(d)/'ama_ui_errors.log').exists())
+                app.capture.lock.acquire()
+                try:
+                    t=time.monotonic();app.pause_capture();app.toggle_capture()
+                    self.assertLess(time.monotonic()-t,.5)
+                    app.after(1,done.set);app.update();time.sleep(.02);app.update()
+                    self.assertTrue(done.is_set())
+                finally:app.capture.lock.release()
+                end=time.monotonic()+3
+                while app._capture_control_busy and time.monotonic()<end:
+                    app.update();time.sleep(.02)
+                self.assertFalse(app._capture_control_busy)
+                self.assertTrue(app.capture.enabled)
+            finally:app.close()
+
     @unittest.skipUnless(sys.platform=='win32' or os.getenv('DISPLAY'),'Interface Tk')
     def test_large_filter_latest_request_does_not_block_tk(self):
         from testes_filtros import sample

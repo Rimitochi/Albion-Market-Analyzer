@@ -335,18 +335,27 @@ class History:
         page=ttk.Frame(win,padding=12)
         page.pack(fill='both',expand=True)
         row=bar(page)
-        with self.api.db_session() as db:
-            ids={r[0] for r in db.execute('SELECT DISTINCT uid FROM ama_prices WHERE server=? UNION SELECT DISTINCT uid FROM ama_capture_history WHERE server=?',(server,server))}
         uid=s.get('uid')
-        if uid:ids.add(uid)
-        names={self.item(u)+' • '+u:u for u in sorted(ids)}
+        names={self.item(uid)+' • '+uid:uid} if uid else {}
+        names_folded={label:fold(label) for label in names}
+        results=queue.Queue()
+        api=self.api;display_names=self.app.names
+        def load_items():
+            try:
+                with api.db_session() as db:
+                    ids={r[0] for r in db.execute('SELECT DISTINCT uid FROM ama_prices WHERE server=? UNION SELECT DISTINCT uid FROM ama_capture_history WHERE server=?',(server,server))}
+                if uid:ids.add(uid)
+                found={api.display_name(u,display_names)+' • '+u:u for u in sorted(ids)}
+                results.put(('names',found,{label:fold(label) for label in found},None))
+            except Exception as ex:results.put(('names',{}, {},str(ex)))
+        self.app.start_local_ui_job(load_items)
         item=tk.StringVar(value=self.item(uid)+' • '+uid if uid else '')
         q=tk.StringVar(value=self.api.QUALITY_LABELS[s.get('quality',1)])
         ttk.Label(row,text='Item').pack(side='left')
         select=ttk.Combobox(row,width=42,textvariable=item)
         def search():
             term=fold(item.get())
-            select.configure(values=[label for label in names if term in fold(label)][:250])
+            select.configure(values=[label for label,f in names_folded.items() if term in f][:250])
         select.configure(postcommand=search)
         select.pack(side='left',padx=6)
         quality=ttk.Combobox(row,width=14,textvariable=q,values=list(self.api.QUALITY_LABELS.values()),state='readonly')
@@ -357,7 +366,7 @@ class History:
         footer.pack(side='bottom',fill='x')
         tree=self.app.auto_table(page,('Data local','Cidade','Lado','Preço/un.','Origem'),(170,145,172,120,235))
         lines={}
-        state={'offset':0,'key':None}
+        state={'offset':0,'key':None,'gen':0,'active':False,'pending':None}
         result=tk.StringVar()
         def show(offset=0):
             key=(names.get(item.get(),item.get().upper()),next(i for i,v in self.api.QUALITY_LABELS.items() if v==q.get()))
@@ -367,10 +376,24 @@ class History:
                 tree.update_titles()
                 for x in (buy,sell):x.set('')
                 result.set('')
-            with self.api.db_session() as db:values=h.quotes(db,server,*key,offset)
-            state.update(offset=offset,key=key)
-            lines.clear()
-            tree.clear_rows()
+            state.update(offset=offset,key=key,gen=state['gen']+1)
+            state['pending']=(state['gen'],key,offset)
+            lines.clear();tree.clear_rows()
+            prev.configure(state='disabled');nxt.configure(state='disabled')
+            info.set('Consultando cotações salvas…')
+            start_quotes()
+        def start_quotes():
+            if state['active'] or state['pending'] is None:return
+            gen,key,offset=state['pending'];state['pending']=None;state['active']=True
+            def work():
+                try:
+                    with api.db_session() as db:values=h.quotes(db,server,*key,offset)
+                    results.put(('quotes',gen,values,None))
+                except Exception as ex:results.put(('quotes',gen,[],str(ex)))
+            self.app.start_local_ui_job(work)
+        def apply_quotes(values):
+            key=state['key'];offset=state['offset']
+            lines.clear();tree.clear_rows()
             types={'sell_price_min':'Oferta de venda','buy_price_max':'Ordem de compra','history':'Média histórica'}
             for i,(city,field,price,ts,source) in enumerate(values[:300]):
                 iid=tree.insert('','end',values=(datetime.fromtimestamp(ts).strftime('%d/%m/%Y %H:%M:%S'),
@@ -381,6 +404,20 @@ class History:
                      else 'Digite parte do nome, abra a lista e escolha um item com cotações salvas nesta qualidade.')
             prev.configure(state='normal' if offset else 'disabled')
             nxt.configure(state='normal' if len(values)>300 else 'disabled')
+        def poll_quotes():
+            for _ in range(4):
+                try:kind,first,second,error=results.get_nowait()
+                except queue.Empty:break
+                if kind=='names':
+                    if not error:names.update(first);names_folded.update(second)
+                    elif not state['active']:info.set('Lista de itens indisponível: '+error[:120])
+                else:
+                    state['active']=False
+                    if first==state['gen']:
+                        if error:info.set('Consulta indisponível: '+error[:120])
+                        else:apply_quotes(second)
+                    start_quotes()
+            if win.winfo_exists():state['poll']=win.after(100,poll_quotes)
         button(row,'Consultar',show)
         prev=ttk.Button(row,text='Anterior',command=lambda:show(max(0,state['offset']-300)))
         nxt=ttk.Button(row,text='Próxima',command=lambda:show(state['offset']+300))
@@ -430,4 +467,8 @@ class History:
         ttk.Label(footer,textvariable=result,wraplength=895,font=(self.api.UI_FONT,11,'bold')).pack(anchor='w')
         show()
         if uid and s.get('raw'): (buy if s.get('kind')=='Compra' else sell).set(entry_value(s['raw']))
-        win.grab_set()
+        state['poll']=win.after(100,poll_quotes)
+        def close_prices():
+            if state.get('poll'):win.after_cancel(state['poll'])
+            win.destroy()
+        win.protocol('WM_DELETE_WINDOW',close_prices)
