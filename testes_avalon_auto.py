@@ -13,6 +13,7 @@ import unittest
 from PIL import Image, ImageDraw, ImageFont
 import avalon as av
 import avalon_windows as win
+import avalon_vision as vision
 from avalon_auto import HoverGate, Calibration, Drafts, title_key, plausible_unknown
 
 class AvalonAuto(unittest.TestCase):
@@ -137,15 +138,15 @@ class AvalonAuto(unittest.TestCase):
                 self.assertEqual(p.selected,target)
                 self.assertEqual(p.content.get(),'Baú Azul')
                 self.assertEqual(len(p.tree.get_children()),222)
-                # N com título exato e crop calibrado salva sem modal.
-                image=Image.new('RGB',(800,600),(50,60,70))
-                cal=Calibration.make(image.size,(.2,.8,.8,.9),(.1,.1,.9,.8))
-                key='ouyosaoeuam';p.auto_pending=(image,cal)
-                p.finish_auto_capture('Ouyos-Aoeuam',None)
+                # Resultado de N sem calibração salva sem modal e mantém filtros.
+                p.auto_save.set(True)
+                image=Image.new('RGB',(640,420),(50,60,70))
+                key='ouyosaoeuam'
+                p.apply_map_reading(vision.MapReading(image,key,'','Nome confirmado'))
                 self.assertTrue(p.archive.has(key))
                 self.assertEqual(av.safe_image(p.archive.path(key)).size,(640,420))
-                p.auto_pending=(image,cal)
-                p.finish_auto_capture('Novo-Mapa',None)
+                self.assertEqual(p.content.get(),'Baú Azul')
+                p.apply_map_reading(vision.MapReading(image,None,'Novo-Mapa','Revisar'))
                 self.assertEqual(len(p.drafts.keys()),1)
                 p.review_draft()
                 self.assertEqual(p.capture_name,'Novo-Mapa')

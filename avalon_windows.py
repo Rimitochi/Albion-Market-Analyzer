@@ -61,7 +61,7 @@ def recognize(image):
         gray=gray.resize((max(1,int(gray.width*factor)),max(1,int(gray.height*factor))))
         ImageOps.autocontrast(gray).save(path)
         env={**os.environ,'AMA_OCR_IMAGE':str(path)}
-        encoded=base64.b64encode(OCR_SCRIPT.encode('utf-16-le')).decode('ascii')
+        encoded=base64.b64encode(OCR_SCRIPT.replace('[Console]::Write($result.Text)','[Console]::Write(($result.Lines | ForEach-Object { $_.Text }) -join [Environment]::NewLine)').encode('utf-16-le')).decode('ascii')
         powershell=Path(os.environ.get('SystemRoot',r'C:\Windows'))/'System32/WindowsPowerShell/v1.0/powershell.exe'
         try:
             result=subprocess.run([str(powershell),'-NoProfile','-NonInteractive','-STA','-EncodedCommand',encoded],
@@ -169,7 +169,7 @@ def cursor_state():
     u=c.windll.user32
     point=w.POINT()
     if not u.GetCursorPos(c.byref(point)):return None
-    return point.x,point.y,bool(u.GetAsyncKeyState(1)&0x8000)
+    return point.x,point.y,bool(u.GetAsyncKeyState(1)&0x8001)
 
 def foreground_game():
     """Apenas confere a janela visível pelo título e nome do executável."""
@@ -213,9 +213,9 @@ def read_keys():
     import ctypes
     state=ctypes.windll.user32.GetAsyncKeyState
     down=lambda key:bool(state(key)&0x8000)
-    return down(0x4e),down(0x11) and down(0x10) and down(0x4d)
+    return bool(state(0x4e)&0x8001),down(0x11) and down(0x10) and bool(state(0x4d)&0x8001)
 
-def capture(hwnd,tooltip=False):
+def capture(hwnd,tooltip=False,with_cursor=False):
     if not IS_WINDOWS or hwnd!=foreground_game():
         raise RuntimeError('A janela do Albion perdeu o foco; captura descartada.')
     import ctypes as c
@@ -229,22 +229,24 @@ def capture(hwnd,tooltip=False):
         set_dpi.argtypes=[c.c_void_p];set_dpi.restype=c.c_void_p
         previous=set_dpi(c.c_void_p(-4))
     try:
-        return capture_region(u,hwnd,tooltip)
+        return capture_region(u,hwnd,tooltip,with_cursor)
     finally:
         if previous:set_dpi(previous)
 
-def capture_region(u,hwnd,tooltip):
+def capture_region(u,hwnd,tooltip,with_cursor=False):
     import ctypes as c
     from ctypes import wintypes as w
     r=w.RECT(); p=w.POINT(0,0)
     if not u.GetClientRect(hwnd,c.byref(r)) or not u.ClientToScreen(hwnd,c.byref(p)):
         raise RuntimeError('Não foi possível localizar a área visível do Albion.')
     left,top,right,bottom=p.x,p.y,p.x+r.right,p.y+r.bottom
-    if tooltip:
+    if tooltip or with_cursor:
         mouse=w.POINT()
         if not u.GetCursorPos(c.byref(mouse)):
             raise RuntimeError('Não foi possível localizar o cursor.')
-        left,top,right,bottom=max(left,mouse.x-430),max(top,mouse.y-200),min(right,mouse.x+430),min(bottom,mouse.y+200)
+        cursor=mouse.x-left,mouse.y-top
+        if tooltip and not with_cursor:
+            left,top,right,bottom=max(left,mouse.x-430),max(top,mouse.y-200),min(right,mouse.x+430),min(bottom,mouse.y+200)
     if right<=left or bottom<=top:
         raise RuntimeError('Região de captura inválida.')
     image=ImageGrab.grab(bbox=(left,top,right,bottom),all_screens=True)
@@ -252,7 +254,7 @@ def capture_region(u,hwnd,tooltip):
         raise RuntimeError('A janela mudou durante a captura; imagem descartada.')
     if all(high<5 for low,high in image.convert('RGB').getextrema()):
         raise RuntimeError('Captura escura; experimente o modo janela sem bordas.')
-    return image
+    return (image,cursor) if with_cursor else image
 
 def place_secondary(widget_hwnd,game_hwnd):
     """Move a janela normal do catálogo para outro monitor, sem foco ou topmost."""
@@ -287,3 +289,37 @@ def place_secondary(widget_hwnd,game_hwnd):
     width=min(rect.right-rect.left,right-left);height=min(rect.bottom-rect.top,bottom-top)
     # SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER: não retira o foco.
     return bool(u.SetWindowPos(hwnd,None,left,top,width,height,0x10|0x4|0x200))
+
+def preview_position(game_hwnd):
+    """Posição da prévia de desktop no canto esquerdo da janela do jogo."""
+    if not IS_WINDOWS or game_hwnd!=foreground_game():return None
+    import ctypes as c
+    from ctypes import wintypes as w
+    u=c.windll.user32;u.GetWindowRect.argtypes=[w.HWND,c.POINTER(w.RECT)]
+    rect=w.RECT()
+    if not u.GetWindowRect(game_hwnd,c.byref(rect)):return None
+    return rect.left+12,rect.top+120,min(420,max(240,(rect.right-rect.left)//4))
+
+def prepare_preview(widget_hwnd):
+    """Marca somente nossa janela desktop como não ativável antes de exibi-la."""
+    if not IS_WINDOWS:return False
+    import ctypes as c
+    from ctypes import wintypes as w
+    u=c.windll.user32
+    u.GetAncestor.argtypes=[w.HWND,w.UINT];u.GetAncestor.restype=w.HWND
+    hwnd=u.GetAncestor(widget_hwnd,2) or widget_hwnd
+    get_style=u.GetWindowLongPtrW;get_style.argtypes=[w.HWND,c.c_int];get_style.restype=c.c_ssize_t
+    set_style=u.SetWindowLongPtrW;set_style.argtypes=[w.HWND,c.c_int,c.c_ssize_t];set_style.restype=c.c_ssize_t
+    style=get_style(hwnd,-20)
+    set_style(hwnd,-20,style|0x08000000|0x00000080) # NOACTIVATE | TOOLWINDOW
+    return bool(get_style(hwnd,-20)&0x08000000)
+
+def position_preview(widget_hwnd,x,y,width,height):
+    if not IS_WINDOWS:return False
+    import ctypes as c
+    from ctypes import wintypes as w
+    u=c.windll.user32
+    u.GetAncestor.argtypes=[w.HWND,w.UINT];u.GetAncestor.restype=w.HWND
+    u.SetWindowPos.argtypes=[w.HWND,w.HWND,c.c_int,c.c_int,c.c_int,c.c_int,w.UINT]
+    hwnd=u.GetAncestor(widget_hwnd,2) or widget_hwnd
+    return bool(u.SetWindowPos(hwnd,w.HWND(-1),x,y,width,height,0x10|0x40|0x200))

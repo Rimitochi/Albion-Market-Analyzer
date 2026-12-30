@@ -1,6 +1,5 @@
 """Janela independente de mapas estáticos e imagens próprias."""
 import queue
-from hashlib import sha256
 import threading
 import time
 import tkinter as tk
@@ -11,7 +10,8 @@ import webbrowser
 from PIL import Image, ImageTk, ImageGrab
 import avalon as av
 import avalon_windows as win
-from avalon_auto import HoverGate, Calibration, Drafts, title_key, plausible_unknown
+import avalon_vision as vision
+from avalon_auto import HoverGate, Calibration, Drafts
 
 class AvalonPanel:
     def __init__(self,app,side,root):
@@ -36,14 +36,19 @@ class AvalonPanel:
         self.ocr_generation=0
         self.reviewing=False
         self.draft_key=None
-        self.auto_pending=None
-        self.queued_capture=None
         self.library_cancel=threading.Event()
         self.library_running=False
         self.blue_sort=False
         self._suspend_refresh=False
-        self.last_hover_digest=None
+        self.current_map=None
+        self.automation_preferences=(win.IS_WINDOWS,win.IS_WINDOWS,win.IS_WINDOWS)
+        self.display_source=None
+        self.display_image=None
         self.monitor_checked=False
+        self.second_monitor=False
+        self.portal_preview=None
+        self.portal_preview_timer=None
+        self.portal_preview_key=None
         self.button=ttk.Button(side,text='Mapas • Avalon',style='Nav.TButton',command=self.open)
         categories=getattr(app,'catnav',None)
         if categories is not None and categories.master==side and categories.winfo_manager()=='pack':
@@ -52,8 +57,11 @@ class AvalonPanel:
 
     def open(self):
         if self.window is not None:
+            was_hidden=self.window.state()=='withdrawn'
             self.window.deiconify()
             self.window.lift()
+            if was_hidden:
+                self.capture_enabled.set(self.automation_preferences[0]);self.hover_enabled.set(self.automation_preferences[1]);self.auto_save.set(self.automation_preferences[2])
             self.refresh()
             self.start_tick()
             return
@@ -103,15 +111,17 @@ class AvalonPanel:
         self.library_status=tk.StringVar(master=w)
         ttk.Label(shell,textvariable=self.library_status,wraplength=1000).pack(fill='x')
         options=ttk.Frame(shell);options.pack(fill='x',pady=(0,5))
-        self.capture_enabled=tk.BooleanVar(master=w,value=False)
-        self.hover_enabled=tk.BooleanVar(master=w,value=False)
-        self.auto_save=tk.BooleanVar(master=w,value=False)
+        self.capture_enabled=tk.BooleanVar(master=w,value=self.automation_preferences[0])
+        self.hover_enabled=tk.BooleanVar(master=w,value=self.automation_preferences[1])
+        self.auto_save=tk.BooleanVar(master=w,value=self.automation_preferences[2])
         self.other_monitor=tk.BooleanVar(master=w,value=True)
+        self.floating=tk.BooleanVar(master=w,value=win.IS_WINDOWS)
         for label,var,callback in (
-            ('Atalhos N / Ctrl+Shift+M',self.capture_enabled,self.toggle_hotkeys),
-            ('Consultar portal ao parar/clicar',self.hover_enabled,self.toggle_hover),
+            ('N / Ctrl+Shift+M',self.capture_enabled,self.toggle_hotkeys),
+            ('Portal ao parar/clicar',self.hover_enabled,self.toggle_hover),
             ('Salvar N automaticamente',self.auto_save,self.toggle_save),
             ('Outro monitor',self.other_monitor,lambda:setattr(self,'monitor_checked',False)),
+            ('Prévia flutuante',self.floating,self.close_portal_preview),
         ):
             check=ttk.Checkbutton(options,text=label,variable=var,command=callback)
             check.pack(side='left',padx=(0,10))
@@ -145,16 +155,18 @@ class AvalonPanel:
         self.canvas.configure(xscrollcommand=sx.set,yscrollcommand=sy.set)
         sy.pack(side='right',fill='y');sx.pack(side='bottom',fill='x');self.canvas.pack(fill='both',expand=True)
         self.canvas.bind('<Configure>',self.schedule_draw)
-        self.status=tk.StringVar(master=w,value='Catálogo de referência • imagens consultadas sob demanda • prints ficam apenas no computador.')
+        self.status=tk.StringVar(master=w,value='N: leitura automática do nome abaixo do minimapa • passe o mouse ou clique no portal • prints ficam apenas no computador.' if win.IS_WINDOWS else 'Catálogo de referência • prints ficam apenas no computador.')
         ttk.Label(shell,textvariable=self.status,wraplength=1080,justify='left').pack(fill='x',pady=(5,0))
         ttk.Label(shell,text='Fontes: Avalon Atlas (MIT) e All Things Albion. Dados estáticos; não representam conexões de portais ou recursos disponíveis agora.',wraplength=1080).pack(fill='x')
         self.refresh();self.start_tick()
 
     def hide(self):
         if self.filter_job is not None:self.window.after_cancel(self.filter_job);self.filter_job=None
+        self.close_portal_preview();self.portal_preview_key=None
+        self.automation_preferences=(self.capture_enabled.get(),self.hover_enabled.get(),self.auto_save.get())
         self.capture_enabled.set(False);self.hover_enabled.set(False);self.auto_save.set(False)
-        self.capture_due=None;self.queued_capture=None;self.hover_gate.reset()
-        self.ocr_generation+=1;self.busy=False;self.auto_pending=None
+        self.capture_due=None;self.hover_gate.reset()
+        self.ocr_generation+=1;self.busy=False
         self.ocr_session.close();self.ocr_session=win.OCRSession()
         if self.tick_id is not None:
             self.window.after_cancel(self.tick_id);self.tick_id=None
@@ -164,24 +176,21 @@ class AvalonPanel:
         self.last_keys=win.read_keys()
         self.capture_due=None;self.monitor_checked=False
         if self.capture_enabled.get():
-            self.status.set('Atalhos ativos. N: captura para revisar. Ctrl+Shift+M: consultar nome sob o mouse. Use em modo janela e confira as regras do jogo.')
+            self.status.set('Atalhos ativos. N: captura do mapa aberto. Ctrl+Shift+M: consultar nome sob o mouse. Use em modo janela e confira as regras do jogo.')
         else:
             self.auto_save.set(False)
             self.status.set('Atalhos desligados. Importar/colar e pesquisar continuam disponíveis.')
 
     def toggle_hover(self):
-        self.hover_gate.reset();self.last_hover_digest=None;self.monitor_checked=False
+        self.hover_gate.reset();self.monitor_checked=False
         if self.hover_enabled.get():
             self.status.set('Consulta automática de nomes visíveis. Mantenha o mouse sobre um portal por meio segundo; janela externa, sem interação com o jogo. Confira as regras do Albion.')
         else:self.status.set('Consulta automática desligada.')
 
     def toggle_save(self):
-        if self.auto_save.get() and self.calibration is None:
-            self.auto_save.set(False)
-            self.status.set('Calibre primeiro um print do mapa aberto com N.');return
         if self.auto_save.get():
             self.capture_enabled.set(True);self.toggle_hotkeys()
-            self.status.set('N: salva títulos exatos na região calibrada. Nomes desconhecidos ficam pendentes para revisão.')
+            self.status.set('N: detecta o mapa grande e lê o nome abaixo do minimapa. Nomes incertos ficam pendentes.')
         else:self.status.set('N continua disponível para revisão manual.')
 
     def blue_only(self):
@@ -240,6 +249,7 @@ class AvalonPanel:
     def choose(self,_event=None):
         items=self.tree.selection()
         if items and items[0]!=self.selected:
+            self.portal_preview_key=None;self.close_portal_preview()
             self.selected=items[0];self.reviewing=False;self.load_selected()
 
     def load_selected(self):
@@ -298,12 +308,18 @@ class AvalonPanel:
             self.canvas.create_text(12,15,text='Imagem do mapa',anchor='nw',fill='#cbd5d1')
             self.canvas.config(scrollregion=(0,0,1,1));self.photo=None
             return
-        img=self.image
-        if not self.actual.get():
-            img=img.copy();img.thumbnail((max(1,self.canvas.winfo_width()-4),max(1,self.canvas.winfo_height()-4)),Image.Resampling.LANCZOS)
+        if self.reviewing:
+            img=self.image
+        else:
+            if self.display_source is not self.image:
+                self.display_source=self.image;self.display_image=vision.preview_image(self.image)
+            img=self.display_image
+        viewport=(max(1,self.canvas.winfo_width()),max(1,self.canvas.winfo_height()))
+        size,origin,area=vision.fit_layout(img.size,viewport,self.actual.get())
+        if size!=img.size:img=img.resize(size,Image.Resampling.LANCZOS)
         self.photo=ImageTk.PhotoImage(img,master=self.window)
-        self.canvas.create_image(0,0,anchor='nw',image=self.photo)
-        self.canvas.config(scrollregion=(0,0,img.width,img.height));self.canvas.xview_moveto(0);self.canvas.yview_moveto(0)
+        self.canvas.create_image(*origin,anchor='nw',image=self.photo)
+        self.canvas.config(scrollregion=(0,0,*area));self.canvas.xview_moveto(0);self.canvas.yview_moveto(0)
 
     def start_tick(self):
         if self.tick_id is None:self.tick()
@@ -326,18 +342,30 @@ class AvalonPanel:
                     while len(self.cache)>6:self.cache.pop(next(iter(self.cache)))
                     if seq==self.sequence:
                         self.image=result;self.draw();self.status.set('Imagem de referência • Avalon Atlas • disponível offline.')
+                        if self.portal_preview_key==key:self.display_portal_preview(key)
                 elif seq==self.sequence:self.status.set('Imagem online indisponível. Use a fonte ou seu próprio print.')
+            elif kind in ('map_read','portal_read'):
+                generation,view_sequence=seq
+                if generation!=self.ocr_generation:continue
+                self.busy=False
+                if error:
+                    self.status.set(error);continue
+                if kind=='map_read':
+                    self.apply_map_reading(result)
+                elif result and view_sequence==self.sequence:
+                    self.portal_preview_key=result
+                    self.show_portal(result)
+                    if self.image is not None:self.display_portal_preview(result)
+                    self.status.set('Portal identificado: '+self.records[result]['name']+' • mapa do destino selecionado.')
+                elif key=='lookup':
+                    self.status.set('Destino não identificado. Mantenha o cursor sobre o portal até aparecer o nome.')
             elif kind=='ocr':
                 generation,view_sequence=seq
                 if generation!=self.ocr_generation:continue
                 self.busy=False
-                if key=='auto_capture':
-                    self.finish_auto_capture(result,error)
-                    continue
                 if view_sequence!=self.sequence:continue
                 if error:
                     self.status.set(error)
-                    if key=='hover':self.hover_enabled.set(False)
                     continue
                 found=av.exact_names(result or '',self.records)
                 if len(found)==1:
@@ -351,34 +379,30 @@ class AvalonPanel:
         enabled=self.capture_enabled.get() or self.hover_enabled.get()
         if enabled and not getattr(self.app,'_update_installing',False):
             keys=win.read_keys();hwnd=win.foreground_game()
-            if hwnd and self.other_monitor.get() and not self.monitor_checked:
-                self.monitor_checked=True
-                try:win.place_secondary(self.window.winfo_id(),hwnd)
-                except (OSError,RuntimeError):pass
+            if hwnd and not self.monitor_checked:
+                self.monitor_checked=True;self.second_monitor=False
+                if self.other_monitor.get():
+                    try:self.second_monitor=win.place_secondary(self.window.winfo_id(),hwnd)
+                    except (OSError,RuntimeError):pass
+            now=time.monotonic()
             if hwnd and self.capture_enabled.get():
                 if keys[0] and not self.last_keys[0] and not keys[1]:
-                    self.capture_due=(time.monotonic()+.65,hwnd,False)
+                    self.capture_due=(now,hwnd,False)
                 elif keys[1] and not self.last_keys[1]:
-                    self.capture_due=(time.monotonic()+.10,hwnd,True)
-            if self.capture_due and time.monotonic()>=self.capture_due[0]:
-                _,expected,tooltip=self.capture_due;self.capture_due=None
-                if hwnd==expected and not tooltip and keys[0]:
-                    self.capture_due=(time.monotonic()+.12,hwnd,False)
-                elif hwnd==expected:
-                    if tooltip:
-                        if not self.busy:self.on_capture(hwnd,True)
-                    else:
-                        if self.pending is not None and not self.auto_save.get():
-                            self.status.set('Há um print pendente. Revise-o antes de capturar outro.')
-                        else:self.on_capture(hwnd,False)
-            if not self.busy and self.queued_capture is not None:
-                image=self.queued_capture;self.queued_capture=None;self.read_map_capture(image)
+                    self.capture_due=(now,hwnd,True)
+            if self.capture_due:
+                stamp,expected,tooltip=self.capture_due
+                if hwnd!=expected or now-stamp>3:
+                    self.capture_due=None
+                elif not self.busy:
+                    self.capture_due=None
+                    self.on_capture(hwnd,tooltip)
             if self.hover_enabled.get():
                 cursor=win.cursor_state() if hwnd else None
-                if self.hover_gate.feed(hwnd,cursor,time.monotonic(),not self.busy and self.capture_due is None and self.queued_capture is None):
+                if self.hover_gate.feed(hwnd,cursor,now,not self.busy and self.capture_due is None):
                     self.on_capture(hwnd,True,automatic=True)
             self.last_keys=keys
-        self.tick_id=self.window.after(100 if enabled else 350,self.tick)
+        self.tick_id=self.window.after(45 if enabled else 350,self.tick)
 
     def show_portal(self,key):
         if self.selected==key and not self.reviewing:return
@@ -390,59 +414,109 @@ class AvalonPanel:
             self.tree.selection_remove(*self.tree.selection())
         self.load_selected()
 
+    def close_portal_preview(self):
+        if self.portal_preview_timer is not None:
+            self.window.after_cancel(self.portal_preview_timer);self.portal_preview_timer=None
+        if self.portal_preview is not None:
+            self.portal_preview.destroy();self.portal_preview=None
+
+    def display_portal_preview(self,key):
+        self.portal_preview_key=None
+        if not self.floating.get() or (self.other_monitor.get() and self.second_monitor) or self.image is None:return
+        hwnd=win.foreground_game()
+        pos=win.preview_position(hwnd)
+        if not pos:return
+        self.close_portal_preview()
+        x,y,width=pos
+        src=self.display_image if self.display_source is self.image else self.image
+        img=src.copy();img.thumbnail((width,290),Image.Resampling.LANCZOS)
+        height=img.height+32
+        popup=self.portal_preview=tk.Toplevel(self.window)
+        popup.withdraw();popup.overrideredirect(True)
+        popup.configure(bg='#222a2b')
+        popup.geometry(f'{width}x{height}{x:+d}{y:+d}')
+        tk.Label(popup,text=self.records[key]['name'],bg='#222a2b',fg='white',font=('Segoe UI',11,'bold')).pack(fill='x')
+        popup.photo=ImageTk.PhotoImage(img,master=popup)
+        tk.Label(popup,image=popup.photo,bg='#222a2b',borderwidth=0).pack(expand=True)
+        try:
+            popup.attributes('-disabled',True)
+            popup.update_idletasks()
+            if not win.prepare_preview(popup.winfo_id()):
+                self.close_portal_preview();return
+            popup.deiconify()
+            win.position_preview(popup.winfo_id(),x,y,width,height)
+            self.portal_preview_timer=self.window.after(6000,self.close_portal_preview)
+        except (tk.TclError,OSError,RuntimeError,AttributeError):
+            self.close_portal_preview()
+
     def on_capture(self,hwnd,tooltip,automatic=False):
-        try:
-            image=win.capture(hwnd,tooltip)
-            if tooltip:
-                if automatic:
-                    sample=image.copy();sample.thumbnail((240,120));digest=sha256(sample.tobytes()).digest()
-                    if digest==self.last_hover_digest:return
-                    self.last_hover_digest=digest
-                self.ocr(image,'hover' if automatic else 'lookup')
-            elif self.busy:
-                self.queued_capture=image
-            else:self.read_map_capture(image)
-        except Exception as exc:
-            if not automatic:self.status.set(str(exc))
+        if self.busy:return
+        if not tooltip:self.close_portal_preview();self.portal_preview_key=None
+        self.busy=True
+        seq=(self.ocr_generation,self.sequence)
+        session=self.ocr_session;records=dict(self.records);cal=self.calibration
+        current=self.current_map
+        kind='portal_read' if tooltip else 'map_read'
+        key='hover' if automatic else 'lookup'
+        if not automatic:self.status.set('Lendo portal…' if tooltip else 'Aguardando abertura do mapa com N…')
+        def work():
+            def read(img):
+                if session.closed:raise RuntimeError('Sessão encerrada.')
+                if getattr(read,'failed',False):raise RuntimeError('OCR do Windows indisponível. Confira o idioma instalado.')
+                try:return session.read(img)
+                except RuntimeError:
+                    if session.closed:raise
+                    # Avoid repeatedly launching a failing fallback for every ROI.
+                    try:return win.recognize(img)
+                    except RuntimeError:
+                        read.failed=True;raise
+            try:
+                if tooltip:
+                    image,cursor=win.capture(hwnd,with_cursor=True)
+                    result=vision.read_portal(image,cursor,records,read,current)
+                else:
+                    before=win.capture(hwnd)
+                    time.sleep(.52)
+                    if session.closed:return
+                    image=win.capture(hwnd)
+                    if vision.visible_map_bounds(image) is None:
+                        time.sleep(.27)
+                        if session.closed:return
+                        image=win.capture(hwnd)
+                    result=vision.read_map(image,records,read,cal,before)
+                self.jobs.put((kind,seq,key,result,None))
+            except Exception as exc:self.jobs.put((kind,seq,key,None,str(exc)))
+        threading.Thread(target=work,daemon=True).start()
 
-    def read_map_capture(self,image):
-        if self.auto_save.get() and self.calibration and self.calibration.compatible(image):
-            self.auto_pending=(image,self.calibration)
-            self.ocr(self.calibration.region(image,'title'),'auto_capture')
-        else:
-            if self.auto_save.get():
-                self.auto_save.set(False)
-                self.status.set('Resolução mudou; recalibre a região do nome.')
-            if self.pending is not None:
-                self.status.set('Revise o print pendente para capturar novamente.');return
-            self.review(image,auto_ocr=True)
-
-    def finish_auto_capture(self,text,error):
-        pending=self.auto_pending;self.auto_pending=None
-        if pending is None:return
-        image,calibration=pending
-        if error:
-            self.status.set(error);return
-        key=title_key(text or '',self.records)
+    def apply_map_reading(self,result):
+        if result.image is None:
+            self.status.set(result.note);return
         try:
-            if key:
-                row=self.records[key]
-                cropped=calibration.region(image,'crop')
-                self.archive.update(row['name'],tier=row.get('tier','?'),image=cropped,prefer_larger=True)
-                self.refresh()
-                if self.selected==key and not self.reviewing:self.load_selected()
-                self.status.set('Mapa catalogado: '+row['name']+' • imagem de maior resolução preservada.')
+            key=result.key
+            if not self.auto_save.get():
+                self.drafts.add(result.image,self.records[key]['name'] if key else result.suggestion)
+                self.refresh();self.status.set('Captura guardada em Revisar pendentes.');return
+            if key or result.confirmed_new:
+                row=self.records.get(key,{})
+                name=row.get('name',result.suggestion)
+                # Preserve sharper local maps; don't retain an old full-screen
+                # capture simply because its unrelated HUD makes it larger.
+                prefer_larger=True
+                if key and self.archive.has(key):
+                    try:
+                        old=av.safe_image(self.archive.path(key))
+                        prefer_larger=vision.visible_map_bounds(old) is None
+                    except (OSError,ValueError):pass
+                key=self.archive.update(name,tier=row.get('tier','?'),image=result.image,prefer_larger=prefer_larger)
+                self.current_map=key;self.refresh()
+                if not self.reviewing:
+                    if self.selected==key:self.load_selected()
+                    else:self.show_portal(key)
+                self.status.set('Mapa salvo automaticamente: '+name+' • '+result.note)
             else:
-                suggestion=plausible_unknown(text or '',self.records)
-                if suggestion:
-                    self.drafts.add(calibration.region(image,'crop'),suggestion)
-                    self.refresh();self.status.set('Mapa novo em revisão: '+suggestion)
-                elif self.pending is None:
-                    self.pending=image;self.capture_name='';self.draft_key=None
-                    self.refresh()
-                    self.status.set('Nome não confirmado. Print em memória; use Revisar pendentes se for o mapa aberto.')
-                else:self.status.set('Nome do mapa não confirmado; mantenha um print para revisão e confira a calibração.')
-        except Exception as exc:self.status.set('Não foi possível catalogar: '+str(exc))
+                self.drafts.add(result.image,result.suggestion)
+                self.refresh();self.status.set(result.note+' Use Revisar pendentes.')
+        except Exception as exc:self.status.set('Não foi possível salvar a captura: '+str(exc))
 
     def ocr(self,img,kind):
         if self.busy:return
@@ -530,7 +604,7 @@ class AvalonPanel:
         w=tk.Toplevel(self.window);w.title('Calibrar área do mapa');w.transient(self.window)
         w.geometry('950x680');w.minsize(700,480)
         frame=ttk.Frame(w,padding=8);frame.pack(fill='both',expand=True)
-        tip=tk.StringVar(master=w,value='1/2 — arraste um retângulo apertado somente sobre o NOME do mapa, abaixo do mapa.')
+        tip=tk.StringVar(master=w,value='1/2 — arraste um retângulo apertado somente sobre o NOME do mapa, na faixa abaixo do minimapa.')
         ttk.Label(frame,textvariable=tip,wraplength=900).pack(fill='x')
         cv=tk.Canvas(frame,bg='#212525',width=900,height=540,highlightthickness=0);cv.pack(fill='both',expand=True)
         img=image.copy();img.thumbnail((900,540),Image.Resampling.LANCZOS)
@@ -573,12 +647,12 @@ class AvalonPanel:
     def calibrate(self):
         if self.pending is None or self.draft_key:
             self.status.set('Abra o mapa com N, capture/importe um print completo e então calibre.');return
-        if not messagebox.askyesno('Calibrar mapa','Confirme que o print pendente mostra o mapa inteiro aberto com a tecla N. O nome deve estar na parte inferior do mapa, fora do minimapa.',parent=self.window):return
+        if not messagebox.askyesno('Calibrar mapa','Confirme que o print pendente mostra o mapa inteiro aberto com a tecla N. O nome deve estar na faixa do canto inferior direito, abaixo do minimapa.',parent=self.window):return
         result=self.select_regions(self.pending)
         if result is None:return
         try:
             result.save(self.root);self.calibration=result
-            self.status.set('Calibração salva. Ative Salvar N automaticamente na próxima captura.')
+            self.status.set('Calibração opcional salva. O recorte automático do mapa grande continua ativo.')
         except Exception as exc:messagebox.showerror('Avalon',str(exc),parent=self.window)
 
     def review_draft(self):
@@ -618,6 +692,7 @@ class AvalonPanel:
 
     def shutdown(self):
         self.library_cancel.set()
+        self.close_portal_preview()
         self.ocr_session.close()
 
     def open_source(self):

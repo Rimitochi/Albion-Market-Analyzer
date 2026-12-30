@@ -47,11 +47,12 @@ Quantidades de pontos por tamanho, baús e entradas foram conferidas com
 disponibilidade depende dela. Sem internet, fotos próprias e dados do catálogo
 continuam acessíveis.
 
-No Windows, ative os atalhos na janela Avalon durante a sessão, se permitido
+No Windows, os atalhos ficam ativos ao abrir a janela Avalon; use-os somente se permitido
 pelas regras do jogo:
 
-- **N:** captura a janela visível após abrir o mapa; revise o nome e a imagem
-  antes de salvar, pois N também pode fechá-lo. Não há envio de teclas ao jogo.
+- **N:** captura automaticamente o mapa grande aberto e seu nome. Quando
+  a leitura não é confiável, o recorte fica disponível para revisão. Não há envio
+  de teclas ao jogo.
 - **Ctrl+Shift+M:** mantenha o cursor sobre o nome visível do portal, no mapa ou
   minimapa, e acione o atalho para OCR local. Somente uma correspondência exata
   e única seleciona um mapa; em caso de dúvida, use a busca manual.
@@ -61,8 +62,8 @@ pelas regras do jogo:
   pasta de dados do AMA; o instalador não substitui esses arquivos. Faça cópias
   dessa pasta para transportar ou manter backup dos prints.
 
-A janela é normal, sem sobreposição forçada; use um segundo monitor ou o jogo
-em modo janela lado a lado. Os atalhos são desligados ao fechar a janela e
+A janela é externa ao jogo; use um segundo monitor, modo janela sem bordas ou
+modo janela lado a lado. A prévia flutuante opcional não ativa a janela. Os atalhos são desligados ao fechar a janela e
 nunca leem memória do jogo, enviam comandos, mapeiam ligações entre portais ou
 registram automaticamente caminhos. O OCR usa os idiomas instalados do
 Windows; na ausência de OCR, digite o nome.
@@ -70,7 +71,7 @@ Confira os [termos do Albion Online](https://albiononline.com/terms_and_conditio
 e a orientação sobre ferramentas de mapeamento antes de usar atalhos durante
 o jogo. O AMA não garante que ferramentas de terceiros sejam aprovadas.
 
-### Consulta por mouse e biblioteca offline (Auto 22)
+### Captura automática, consulta por mouse e biblioteca offline
 
 - Na janela **Mapas • Avalon**, o botão **Só baús azuis** filtra os mapas
   conhecidos com baús azuis. Clique no cabeçalho Azuis para ordenar.
@@ -78,27 +79,31 @@ o jogo. O AMA não garante que ferramentas de terceiros sejam aprovadas.
   perto do cursor quando o Albion está em primeiro plano. Aguardamos cerca
   de 550 ms de repouso do mouse e usamos OCR local com correspondência exata;
   o mapa anterior permanece aberto se o nome não for identificado. O resultado
-  aparece na janela externa já aberta, sem pressionar teclas, mover o mouse,
-  registrar ligações entre regiões ou forçar uma sobreposição.
+  aparece na janela externa já aberta. Se houver apenas um monitor, **Prévia
+  flutuante** mostra por seis segundos uma pequena janela não ativável, quando
+  o modo de vídeo permitir. O AMA não envia teclas, move o mouse ou registra
+  ligações entre regiões.
 - **Baixar biblioteca (400)** consulta as imagens públicas do Avalon Atlas na
   versão fixa indicada acima e armazena os originais WebP no cache privado
   `avalon/referencias/`. Os metadados já vêm no instalador. O download é
   opcional, sequencial, retomável e pode ser pausado. Se a fonte bloquear ou
   faltar conexão, tente mais tarde. Uma imagem capturada pelo usuário sempre
   tem preferência sobre a de referência.
-- Para catalogar por N automaticamente, primeiro habilite os atalhos, abra o
-  mapa e capture um print completo. Clique em **Calibrar mapa** e marque o
-  retângulo apertado do nome na parte inferior do mapa (fora do minimapa).
-  Em seguida selecione a área do mapa que quer salvar, ou a imagem inteira.
-  Ative **Salvar N automaticamente**. O AMA salva somente nomes completos
-  identificados na região calibrada, na resolução original. Ao alterar a
-  resolução, calibre novamente. Imagens de maior resolução são preservadas
-  e o número de capturas e a data da última captura ficam registrados.
-- Nomes novos plausíveis são guardados em **Revisar pendentes** para confirmar
-  antes de entrar no catálogo. Se não houver nome, não catalogamos um mapa
-  arbitrário. Um print sem identificação pode ficar em memória para revisão.
+- Ao abrir **Mapas • Avalon** no Windows, os atalhos, consulta por portal e
+  **Salvar N automaticamente** estão ativos por padrão. Pressione N para abrir
+  o mapa grande. O AMA detecta a moldura, lê o nome na faixa abaixo do
+  minimapa (e corrobora com o cabeçalho quando necessário) e guarda somente
+  o recorte do mapa na resolução original. Pressionar N para fechar o mapa
+  não salva a tela normal. A calibração manual é opcional para HUDs diferentes.
+  Imagens de maior resolução útil são preservadas; data e contagem de capturas
+  continuam registradas.
+- Nomes novos concordantes nas duas regiões entram no acervo; quando a leitura
+  é incerta ou falha, o recorte fica salvo localmente em **Revisar pendentes**
+  para evitar associar uma imagem ao mapa errado. A prévia centraliza as
+  imagens e remove apenas faixas cinzas uniformes da exibição, sem alterar
+  arquivos de referência.
 - As opções de captura de tela são desligadas ao fechar a janela Avalon.
-  Consulte o suporte do jogo sobre a permissão para reconhecimento automático
+  Ao reabrir o catálogo, as opções anteriores são restauradas. Consulte o suporte do jogo sobre a permissão para reconhecimento automático
   de tela antes de ativá-las. Nenhuma consulta comprova que um baú esteja
   disponível naquele momento. O catálogo é de características estáticas.
 
