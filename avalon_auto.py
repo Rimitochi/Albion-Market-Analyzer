@@ -9,30 +9,64 @@ from uuid import uuid4
 import avalon as av
 
 class HoverGate:
-    """Consultas limitadas por parada, com novas tentativas apenas se não resolvido."""
+    """Consultas limitadas por parada; ausência exige leituras concordantes."""
+    MAX_TRIES=3
+
     def __init__(self):
+        self.generation=0
         self.reset()
+
     def reset(self):
+        self.generation+=1
         self.window=None; self.anchor=None; self.since=0.; self.tries=0
         self.last_click=False; self.clicked=False; self.last_read=-100.; self.resolved=False
+        self.clear_unknown()
+
+    def clear_unknown(self):
+        self.unknown=None; self.unknown_count=0
+
     @staticmethod
     def near(first,second,radius=16):
         return bool(first and second and max(abs(first[0]-second[0]),abs(first[1]-second[1]))<=radius)
-    def matches(self,hwnd,cursor):
-        return hwnd==self.window and self.near(self.anchor,cursor)
+
+    def matches(self,hwnd,cursor,generation=None):
+        return (hwnd==self.window and self.near(self.anchor,cursor)
+                and (generation is None or generation==self.generation))
+
     def mark_success(self,hwnd,cursor):
-        if self.matches(hwnd,cursor):self.resolved=True
-    def feed(self, hwnd, cursor, now, available=True):
+        if self.matches(hwnd,cursor):
+            self.resolved=True;self.clear_unknown()
+
+    def confirm_unknown(self,name):
+        """Nunca conclui ausência no primeiro OCR. Só na última tentativa,
+        com pelo menos duas leituras consecutivas iguais do mesmo portal."""
+        key=av.name_key(name)
+        if not key:
+            self.clear_unknown();return False
+        if key==self.unknown:self.unknown_count+=1
+        else:self.unknown=key;self.unknown_count=1
+        return self.tries>=self.MAX_TRIES and self.unknown_count>=2
+
+    def track(self,hwnd,cursor,now):
+        # Mesmo enquanto o OCR trabalha, invalida resultados se o cursor
+        # sair e voltar ao mesmo ponto ou a janela perder o foco.
         if hwnd is None or cursor is None:
-            self.reset();return False
+            if self.window is not None:self.reset()
+            return False
         x,y,down=cursor
         if hwnd!=self.window:
             self.reset();self.window=hwnd
         if not self.near(self.anchor,(x,y),12):
+            self.generation+=1;self.clear_unknown()
             self.anchor=(x,y);self.since=now;self.tries=0;self.clicked=False;self.resolved=False
         if down and not self.last_click:
-            self.clicked=True;self.since=now
+            self.generation+=1;self.clear_unknown()
+            self.clicked=True;self.since=now;self.tries=0;self.resolved=False
         self.last_click=down
+        return True
+
+    def feed(self, hwnd, cursor, now, available=True):
+        if not self.track(hwnd,cursor,now):return False
         if not available or now-self.last_read<.45:return False
         dwell=now-self.since
         if self.clicked and dwell>=.12:

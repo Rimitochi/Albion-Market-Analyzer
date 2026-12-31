@@ -77,8 +77,8 @@ o jogo. O AMA não garante que ferramentas de terceiros sejam aprovadas.
   conhecidos com baús azuis. Clique no cabeçalho Azuis para ordenar.
 - A opção **Consultar portal ao parar/clicar** consulta somente o texto visível
   perto do cursor quando o Albion está em primeiro plano. Aguardamos cerca
-  de 350 ms de repouso do mouse (até três tentativas espaçadas, apenas se o nome não for reconhecido) e usamos OCR local com correspondência exata;
-  o mapa anterior permanece aberto se o nome não for identificado. O resultado
+  de 350 ms de repouso do mouse (até três tentativas espaçadas, apenas se o nome não for reconhecido) e usamos OCR local com correspondência exata.
+  O recorte mais amplo e uma variante de contraste podem corrigir erros do OCR. Um nome parecido com outro do catálogo não é tratado como ausente; nunca selecionamos uma aproximação. Só exibimos “Mapa não registrado” após três tentativas no mesmo portal, com pelo menos duas leituras consecutivas concordantes. O mapa anterior permanece aberto se o nome não for identificado. O resultado
   aparece na janela externa já aberta. **Prévia flutuante** mostra uma janela não ativável enquanto o cursor permanece no portal, quando o modo de vídeo permitir. Prints locais e referências offline têm prioridade; a prévia avisa sobre carregamento, ausência de mapa registrado ou falha da biblioteca. Resultados atrasados de um portal anterior são descartados. O AMA não envia teclas, move o mouse ou registra
   ligações entre regiões.
 - **Baixar biblioteca (400)** consulta as imagens públicas do Avalon Atlas na
@@ -98,8 +98,13 @@ o jogo. O AMA não garante que ferramentas de terceiros sejam aprovadas.
   é incerta ou falha, o recorte fica salvo localmente em **Revisar prints**, sem duplicar capturas equivalentes
   para evitar associar uma imagem ao mapa errado. A prévia centraliza as
   imagens no fundo do programa, corta faixas cinzas e deixa transparente o exterior
-  da moldura identificada, sem alterar arquivos originais. O visualizador flutuante
-  tem exatamente o tamanho da imagem. Em Revisar prints, selecione um para
+  da moldura identificada, sem alterar arquivos originais. A prévia flutuante tem
+  moldura losangular original em bronze, exterior transparente no Windows,
+  nome, tier e contagem de baús azuis, verdes e dourados do catálogo. Grupos
+  de quatro verdes aparecem separadamente (ex.: 2 + 1×4); — significa dado
+  desconhecido. Se a imagem não for losangular, ela é enquadrada por inteiro
+  dentro da moldura para não cortar pontos do mapa. A miniatura é gerada
+  fora do thread da interface, com cache limitado. Em Revisar prints, selecione um para
   conferir, atribuir nome e salvar; Ctrl/Shift permitem selecionar vários e excluir
   somente os pendentes, com confirmação.
 - As opções de captura de tela são desligadas ao fechar a janela Avalon.

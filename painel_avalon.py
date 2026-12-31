@@ -6,11 +6,14 @@ import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, simpledialog
 from pathlib import Path
 import webbrowser
+import weakref
+from urllib.error import HTTPError
 
 from PIL import Image, ImageTk, ImageGrab
 import avalon as av
 import avalon_windows as win
 import avalon_vision as vision
+import avalon_preview as portal_art
 from avalon_auto import HoverGate, Calibration, Drafts
 
 class AvalonPanel:
@@ -52,6 +55,10 @@ class AvalonPanel:
         self.portal_preview_timer=None
         self.portal_preview_key=None
         self.portal_context=None
+        self.portal_render_busy=False
+        self.portal_render_pending=None
+        self.portal_card_cache={}
+        self.image_retry_sequence=None
         self.button=ttk.Button(side,text='Mapas • Avalon',style='Nav.TButton',command=self.open)
         categories=getattr(app,'catnav',None)
         if categories is not None and categories.master==side and categories.winfo_manager()=='pack':
@@ -281,8 +288,9 @@ class AvalonPanel:
             try:
                 self.image=av.safe_image(self.archive.path(key));self.draw()
                 self.status.set('Print local • armazenado em resolução original.')
+                return
             except Exception as exc:self.status.set(f'Print local indisponível: {exc}')
-        elif key in self.base:
+        if key in self.base:
             if key in self.cache:
                 self.image=self.cache[key];self.draw();self.status.set('Imagem de referência • Avalon Atlas.')
             else:
@@ -310,7 +318,7 @@ class AvalonPanel:
         self.image_loading=True
         def work():
             try:self.jobs.put(('image',seq,key,av.reference_image(row,self.root,timeout=3),None))
-            except Exception as exc:self.jobs.put(('image',seq,key,None,str(exc)))
+            except Exception as exc:self.jobs.put(('image',seq,key,None,exc))
         threading.Thread(target=work,daemon=True).start()
 
     def schedule_draw(self,_event=None):
@@ -360,6 +368,10 @@ class AvalonPanel:
                     try:self.second_monitor=win.place_secondary(self.window.winfo_id(),hwnd)
                     except (OSError,RuntimeError):pass
             now=time.monotonic()
+            # Track the movement before consuming OCR results. A move away and
+            # back during a slow OCR must not confirm the old hover.
+            cursor=win.cursor_state() if hwnd else None
+            if self.hover_enabled.get():self.hover_gate.track(hwnd,cursor,now)
             if self.portal_context and not self.portal_context_valid():self.close_portal_preview()
             if hwnd and self.capture_enabled.get():
                 if keys[0] and not self.last_keys[0] and not keys[1]:
@@ -391,11 +403,33 @@ class AvalonPanel:
                         self.image=result;self.draw();self.status.set('Imagem de referência • Avalon Atlas • disponível offline.')
                         if self.portal_preview_key==key:self.display_portal_preview(key)
                 elif seq==self.sequence:
-                    missing='404' in str(error) or 'não possui imagem' in str(error)
-                    note='Mapa sem imagem registrada.' if missing else 'Sem print local; imagem da biblioteca indisponível.'
+                    code=error.code if isinstance(error,HTTPError) else None
+                    missing=code==404 or 'não possui imagem' in str(error)
+                    # Network failures are not evidence that the map is absent.
+                    # Retry once on this selection, without a loop or a burst.
+                    if (not missing and code not in (403,429) and self.portal_preview_key==key
+                            and self.portal_context_valid() and self.image_retry_sequence!=seq):
+                        self.image_retry_sequence=seq
+                        if self.preview_job is not None:self.window.after_cancel(self.preview_job)
+                        self.preview_job=self.window.after(450,lambda seq=seq,key=key,row=self.records[key]:self.request_image(seq,key,row))
+                        note='Tentando carregar a referência novamente…'
+                    else:
+                        note=('Mapa catalogado; imagem de referência não registrada.' if missing
+                              else 'Mapa catalogado; biblioteca temporariamente indisponível.')
                     self.status.set(note)
                     if self.portal_preview_key==key:
                         self.show_portal_notice(self.records[key]['name'],note)
+            elif kind=='portal_render':
+                self.portal_render_busy=False
+                view,key,source,context,cache_key=seq
+                if result is not None:
+                    self.portal_card_cache[cache_key]=(weakref.ref(source),result)
+                    while len(self.portal_card_cache)>4:self.portal_card_cache.pop(next(iter(self.portal_card_cache)))
+                if (view==self.sequence and key==self.portal_preview_key and self.image is source
+                        and context==self.portal_context and self.portal_context_valid()):
+                    if result is not None:self.make_portal_popup(image=result)
+                    elif error:self.show_portal_notice(self.records[key]['name'],'Não foi possível preparar a prévia.')
+                self.start_portal_render()
             elif kind in ('map_read','portal_read'):
                 generation,view_sequence,*epoch=seq
                 if generation!=self.ocr_generation:continue
@@ -404,35 +438,14 @@ class AvalonPanel:
                 # was running. Never save a delayed result of a closing map.
                 if kind=='map_read' and (not epoch or epoch[0]!=self.map_epoch):continue
                 if error:
+                    if kind=='portal_read' and result and view_sequence==self.sequence:
+                        self.apply_portal_reading(None,result[1])
                     self.status.set(error);continue
                 if kind=='map_read':
                     self.apply_map_reading(result)
                 elif view_sequence==self.sequence and result:
                     reading,origin=result
-                    if not reading:continue
-                    if origin[2] and not (win.foreground_game()==origin[0] and HoverGate.near(origin[1],win.cursor_state())):continue
-                    self.portal_context=origin
-                    self.hover_gate.mark_success(origin[0],origin[1])
-                    if reading.key:
-                        self.portal_preview_key=reading.key
-                        self.show_portal(reading.key)
-                        # Selecting an already-selected map may follow a failed
-                        # reference lookup; retry once on a fresh hover.
-                        if self.image is None and reading.key in self.base and not self.image_loading and self.preview_job is None:
-                            self.load_selected()
-                        if self.selected==reading.key and self.image is not None:
-                            self.display_portal_preview(reading.key)
-                        elif reading.key in self.base:
-                            self.show_portal_notice(reading.name,'Carregando imagem do mapa…')
-                        else:
-                            self.show_portal_notice(reading.name,'Mapa sem imagem registrada.')
-                        self.status.set('Portal: '+reading.name+(' • sem imagem registrada.' if reading.key not in self.base and self.image is None else ''))
-                    else:
-                        self.portal_preview_key=None
-                        self.status.set('Mapa não registrado: '+reading.name)
-                        self.show_portal_notice(reading.name,'Mapa não registrado.')
-                elif key=='lookup':
-                    self.status.set('Destino não identificado. Mantenha o cursor sobre o portal até aparecer o nome.')
+                    self.apply_portal_reading(reading,origin)
             elif kind=='ocr':
                 generation,view_sequence=seq
                 if generation!=self.ocr_generation:continue
@@ -471,6 +484,41 @@ class AvalonPanel:
                     self.on_capture(hwnd,True,automatic=True)
             self.last_keys=keys
 
+    def apply_portal_reading(self,reading,origin):
+        hwnd,cursor,automatic,generation=origin
+        if win.foreground_game()!=hwnd:return
+        if automatic and (not self.hover_gate.matches(hwnd,win.cursor_state(),generation)
+                          or not HoverGate.near(cursor,win.cursor_state())):return
+        if not reading:
+            if automatic:self.hover_gate.clear_unknown()
+            else:self.status.set('Destino não identificado. Mantenha o cursor sobre o portal até aparecer o nome.')
+            return
+        # An unknown name is not a success on the first attempt. Verify
+        # independent screenshots while the pointer stays in this hover.
+        if not reading.key:
+            if not automatic or not self.hover_gate.confirm_unknown(reading.name):
+                if not automatic:self.status.set('Nome ainda não confirmado. Mantenha o cursor sobre o portal.')
+                return
+            self.portal_context=origin;self.portal_preview_key=None
+            self.hover_gate.mark_success(hwnd,cursor)
+            self.status.set('Mapa não registrado: '+reading.name)
+            self.show_portal_notice(reading.name,'Mapa não registrado.')
+            return
+        self.portal_context=origin;self.portal_preview_key=reading.key
+        self.hover_gate.mark_success(hwnd,cursor)
+        self.show_portal(reading.key)
+        # A previous reference request may have failed; a new hover rechecks
+        # the image cache and disk even when the selected destination is the same.
+        if self.image is None and reading.key in self.base and not self.image_loading and self.preview_job is None:
+            self.load_selected()
+        if self.selected==reading.key and self.image is not None:
+            self.display_portal_preview(reading.key)
+        elif reading.key in self.base:
+            self.show_portal_notice(reading.name,'Carregando imagem do mapa…')
+        else:
+            self.show_portal_notice(reading.name,'Mapa sem imagem registrada.')
+        self.status.set('Portal: '+reading.name+(' • sem imagem registrada.' if reading.key not in self.base and self.image is None else ''))
+
     def show_portal(self,key):
         if self.selected==key and not self.reviewing:return
         # Preserve filters and never focus/lift on an automatic lookup.
@@ -483,11 +531,15 @@ class AvalonPanel:
 
     def portal_context_valid(self):
         if not self.portal_context:return False
-        hwnd,origin,automatic=self.portal_context
-        return win.foreground_game()==hwnd and (not automatic or HoverGate.near(origin,win.cursor_state(),20))
+        hwnd,origin,automatic,generation=self.portal_context
+        if win.foreground_game()!=hwnd:return False
+        if not automatic:return True
+        cursor=win.cursor_state()
+        return self.hover_gate.matches(hwnd,cursor,generation) and HoverGate.near(origin,cursor,16)
 
     def close_portal_preview(self):
         self.portal_preview_key=None;self.portal_context=None
+        self.portal_render_pending=None
         self.destroy_portal_popup()
 
     def destroy_portal_popup(self):
@@ -503,22 +555,23 @@ class AvalonPanel:
         self.destroy_portal_popup()
         x,y,width=pos
         if image is not None:
-            img=image.copy();img.thumbnail((width,290),Image.Resampling.LANCZOS)
-            x+=width-img.width;width=img.width;height=img.height
+            img=portal_art.chroma_image(image)
+            width,height=img.size
         else:height=92
         popup=self.portal_preview=tk.Toplevel(self.window)
         popup.withdraw();popup.overrideredirect(True)
-        bg=self.map_background if image is not None else '#30251d'
+        bg=portal_art.TRANSPARENT_KEY if image is not None else '#30251d'
         popup.configure(bg=bg)
         popup.geometry(f'{width}x{height}{x:+d}{y:+d}')
         if image is not None:
             popup.photo=ImageTk.PhotoImage(img,master=popup)
-            tk.Label(popup,image=popup.photo,bg=self.map_background,borderwidth=0,highlightthickness=0,padx=0,pady=0).pack()
+            tk.Label(popup,image=popup.photo,bg=bg,borderwidth=0,highlightthickness=0,padx=0,pady=0).pack()
         else:
             tk.Label(popup,text=name,bg=bg,fg='#f3d5a0',font=('Segoe UI',11,'bold'),wraplength=width-18).pack(pady=(9,3))
             tk.Label(popup,text=notice,bg=bg,fg='#ffffff',wraplength=width-18).pack()
         try:
             popup.attributes('-disabled',True)
+            if image is not None:popup.attributes('-transparentcolor',portal_art.TRANSPARENT_KEY)
             popup.update_idletasks()
             if not win.prepare_preview(popup.winfo_id()):
                 self.destroy_portal_popup();return
@@ -533,9 +586,32 @@ class AvalonPanel:
         self.make_portal_popup(name=name,notice=notice)
 
     def display_portal_preview(self,key):
-        if self.portal_preview_key!=key or self.selected!=key or self.reviewing or self.image is None:return
-        src=self.display_image if self.display_source is self.image else vision.preview_image(self.image)
-        self.make_portal_popup(image=src)
+        if (self.portal_preview_key!=key or self.selected!=key or self.reviewing or self.image is None
+                or not self.floating.get() or not self.portal_context_valid()):return
+        pos=win.preview_position(self.portal_context[0])
+        if not pos:return
+        width=pos[2];row=self.records[key];source=self.image
+        cache_key=(key,width,row.get('tier'),row['name'],portal_art.chest_counts(row))
+        cached=self.portal_card_cache.get(cache_key)
+        if cached and cached[0]() is source:
+            self.make_portal_popup(image=cached[1]);return
+        # A single raster worker with one latest pending request, no unbounded
+        # queue and no crop/resize work on Tk's event loop.
+        self.portal_render_pending=(self.sequence,key,source,self.portal_context,cache_key,dict(row),width)
+        self.start_portal_render()
+
+    def start_portal_render(self):
+        if self.portal_render_busy or self.portal_render_pending is None:return
+        view,key,source,context,cache_key,row,width=self.portal_render_pending
+        self.portal_render_pending=None
+        if (view!=self.sequence or key!=self.portal_preview_key or context!=self.portal_context
+                or not self.portal_context_valid()):return
+        self.portal_render_busy=True
+        seq=(view,key,source,context,cache_key)
+        def work():
+            try:self.jobs.put(('portal_render',seq,key,portal_art.render_portal_card(source,row,width),None))
+            except Exception as exc:self.jobs.put(('portal_render',seq,key,None,str(exc)))
+        threading.Thread(target=work,daemon=True).start()
 
     def on_capture(self,hwnd,tooltip,automatic=False):
         if self.busy:return
@@ -547,7 +623,7 @@ class AvalonPanel:
         seq=(self.ocr_generation,self.sequence) if tooltip else (self.ocr_generation,self.sequence,self.map_epoch)
         session=self.ocr_session;records=dict(self.records);cal=self.calibration
         current=self.current_map
-        origin=(hwnd,win.cursor_state(),automatic) if tooltip else None
+        origin=(hwnd,win.cursor_state(),automatic,self.hover_gate.generation) if tooltip else None
         kind='portal_read' if tooltip else 'map_read'
         self.active_capture_kind=kind
         key='hover' if automatic else 'lookup'
@@ -567,7 +643,7 @@ class AvalonPanel:
                 if tooltip:
                     image,cursor=win.capture(hwnd,with_cursor=True)
                     result=vision.read_portal_details(image,cursor,records,read,current)
-                    result=(result,origin) if result else None
+                    result=(result,origin)
                 else:
                     image,before=vision.capture_stable_map(lambda:win.capture(hwnd),cancel)
                     if image is None:
@@ -575,7 +651,7 @@ class AvalonPanel:
                     else:result=vision.read_map(image,records,read,cal,before)
                     if cancel.is_set():result=vision.MapReading(None,None,'','Captura anterior cancelada.')
                 self.jobs.put((kind,seq,key,result,None))
-            except Exception as exc:self.jobs.put((kind,seq,key,None,str(exc)))
+            except Exception as exc:self.jobs.put((kind,seq,key,(None,origin) if tooltip else None,str(exc)))
         threading.Thread(target=work,daemon=True).start()
 
     def apply_map_reading(self,result):

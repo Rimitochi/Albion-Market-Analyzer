@@ -338,7 +338,11 @@ def preview_position(game_hwnd):
     u=c.windll.user32;u.GetWindowRect.argtypes=[w.HWND,c.POINTER(w.RECT)]
     rect=w.RECT()
     if not u.GetWindowRect(game_hwnd,c.byref(rect)):return None
-    return rect.left+12,rect.top+120,min(420,max(240,(rect.right-rect.left)//4))
+    h=rect.bottom-rect.top;w=rect.right-rect.left
+    top=min(120,max(12,h//8))
+    # The card now includes name and chest legends. Keep it on-screen.
+    width=max(224,min(420,w//4,int(max(224,h-top-20)/1.08)))
+    return rect.left+12,rect.top+top,width
 
 def prepare_preview(widget_hwnd):
     """Marca somente nossa janela desktop como não ativável antes de exibi-la."""
@@ -351,7 +355,7 @@ def prepare_preview(widget_hwnd):
     get_style=u.GetWindowLongPtrW;get_style.argtypes=[w.HWND,c.c_int];get_style.restype=c.c_ssize_t
     set_style=u.SetWindowLongPtrW;set_style.argtypes=[w.HWND,c.c_int,c.c_ssize_t];set_style.restype=c.c_ssize_t
     style=get_style(hwnd,-20)
-    set_style(hwnd,-20,style|0x08000000|0x00000080) # NOACTIVATE | TOOLWINDOW
+    set_style(hwnd,-20,style|0x08000000|0x00000080|0x00000020) # NOACTIVATE | TOOLWINDOW | TRANSPARENT
     return bool(get_style(hwnd,-20)&0x08000000)
 
 def position_preview(widget_hwnd,x,y,width,height):

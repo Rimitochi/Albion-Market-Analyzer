@@ -341,20 +341,54 @@ def portal_details(text,records,current=None):
     if key:return PortalReading(key,records[key]['name'])
     return None
 
+def resembles_catalog_name(name,records):
+    """Erros pequenos de OCR não são prova de que o destino não existe.
+    Não seleciona automaticamente um nome aproximado."""
+    token=av.name_key(name)
+    if len(token)<8:return False
+    # Common OCR confusions (rn/m, cl/d, I/l/1) can cost two edits.
+    limit=1 if len(token)<11 else 2
+    return any(abs(len(key)-len(token))<=limit and edit_distance(token,key)<=limit
+               for key in records)
+
 def read_portal_details(image,cursor,records,read,current=None):
-    # The HUD is already excluded from the tooltip crops; use its current
-    # name only when needed to avoid delaying the first compact-region OCR.
+    # Exact readings are fast. An unknown in the compact region is only
+    # provisional: the wider crop may contain the complete tooltip.
     near_hud=cursor[0]>image.width*.65 and cursor[1]>image.height*.65
-    for roi in reversed(tooltip_regions(image,cursor)):
+    unknown={};ambiguous=False
+    regions=list(reversed(tooltip_regions(image,cursor)))
+    def known(result,text):
+        if near_hud and not PORTAL_WORDS.search(text):
+            try:visible_current=title_exact(read(enhance_title(crop_rel(image,TITLE_REGIONS[0]))),records)
+            except RuntimeError:visible_current=None
+            if result.key==(visible_current or current):return None
+        return result
+    for roi in regions:
         text=read(roi)
         result=portal_details(text,records,current)
-        if result:
-            if near_hud and result.key and not PORTAL_WORDS.search(text):
-                try:current=title_exact(read(enhance_title(crop_rel(image,TITLE_REGIONS[0]))),records)
-                except RuntimeError:pass
-                if result.key==current:continue
-            return result
-    return None
+        if not result:continue
+        if result.key:
+            exact=known(result,text)
+            if exact:return exact
+            continue
+        if resembles_catalog_name(result.name,records):
+            ambiguous=True;continue
+        unknown[av.name_key(result.name)]=result
+    # An alternate contrast pass only for an apparent OCR typo, not for
+    # every idle mouse position. It still requires an exact catalog match.
+    if ambiguous and regions:
+        text=read(enhance_title(regions[0],1))
+        result=portal_details(text,records,current)
+        if result and result.key:
+            exact=known(result,text)
+            if exact:return exact
+        # If any crop looks like a known destination, do not classify it as
+        # absent based on another, inconsistent crop.
+        return None
+
+    # A plausible unknown remains provisional, even if both crops agreed.
+    # The hover gate confirms it across separate screenshots.
+    return next(iter(unknown.values())) if len(unknown)==1 else None
 
 def read_portal(image,cursor,records,read,current=None):
     result=read_portal_details(image,cursor,records,read,current)
