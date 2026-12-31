@@ -23,6 +23,7 @@ MAX_METADATA=1024*1024
 USER_AGENT="AlbionMarketAnalyzer/"+".".join(map(str,APP_VERSION))
 RELEASE_HOSTS={"github.com","release-assets.githubusercontent.com","objects.githubusercontent.com","github-releases.githubusercontent.com"}
 APP_ID="{A8F5E897-2013-4C41-8C67-8C3120D8C2AC}"
+SETUP_MUTEX=r"Local\AlbionMarketAnalyzer_Setup_A8F5E897"
 BACKUP_NAMES=("mercado_v47.sqlite3","config_v2.json","historico_v2.json")
 BACKUP_DATABASES=(BACKUP_NAMES[0],"fama_v1.sqlite3")
 
@@ -196,9 +197,37 @@ def installed_executable(executable=None):
     except (ImportError,OSError,ValueError):pass
     return False
 
+def installer_running():
+    """An installer's mutex prevents a second AMA window launching another Setup."""
+    if sys.platform!="win32":return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+        kernel=ctypes.WinDLL("kernel32",use_last_error=True)
+        kernel.OpenMutexW.argtypes=[wintypes.DWORD,wintypes.BOOL,wintypes.LPCWSTR]
+        kernel.OpenMutexW.restype=wintypes.HANDLE
+        kernel.CloseHandle.argtypes=[wintypes.HANDLE]
+        handle=kernel.OpenMutexW(0x100000,False,SETUP_MUTEX)
+        if handle:
+            kernel.CloseHandle(handle)
+            return True
+        return ctypes.get_last_error()==5
+    except (OSError,AttributeError):return False
+
+def wait_capture_shutdown(capture,timeout=18):
+    """Wait for capture first and its price writer second, before the backup."""
+    deadline=time.monotonic()+timeout
+    for label,thread in (("captura",getattr(capture,"thread",None)),
+                         ("gravação dos preços",getattr(capture,"offer_writer",None))):
+        if thread is not None and thread.is_alive():
+            thread.join(max(0.,deadline-time.monotonic()))
+        if thread is not None and thread.is_alive():
+            raise UpdateError("A "+label+" ainda está encerrando. Tente novamente.")
+
 def launch_installer(path,release,installed,on_exit=False):
     if sys.platform!="win32" or not getattr(sys,"frozen",False):raise UpdateError("Instalação automática disponível no EXE do Windows.")
     if release.version<=APP_VERSION:raise UpdateError("Instalação de versão antiga ou igual bloqueada.")
+    if installer_running():raise UpdateError("Outra atualização do AMA está em andamento.")
     verify_file(path,release)
     args=[str(Path(path).resolve()),"/NORESTART","/NOFORCECLOSEAPPLICATIONS","/NORESTARTAPPLICATIONS"]
     if installed:args+=["/SILENT","/SP-","/AMAUPDATE=2" if on_exit else "/AMAUPDATE=1"]

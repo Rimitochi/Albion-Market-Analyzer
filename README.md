@@ -216,3 +216,7 @@ de sucesso; mensagens não decodificadas não geram compras presumidas.
 
 - A captura mantém os sockets UDP 5056 abertos durante as consultas, com reconexão automática e tolerância a adaptadores indisponíveis. A gravação de observações de preços tem fila limitada independente, para não bloquear a recepção de eventos. O diagnóstico mostra interfaces ativas, falhas, fila e descartes.
 - A cidade ainda exige identificação exata pelo jogo ou confirmação manual. Compras e baús sem cidade confirmada não são atribuídos a uma cidade presumida. Se não houver reconhecimento, atravesse uma região e reabra o baú; consulte Diagnóstico para comparar os contadores.
+
+### Encerramento automático para atualização
+
+O Setup verifica os processos do executável no caminho exato da instalação. Solicita o fechamento normal, aguarda até 15 segundos e encerra apenas as instâncias confirmadas que ficaram presas. Antes de substituir os arquivos, verifica se o EXE está liberado (inclusive se o cliente anterior for antigo). O atualizador aguarda também a fila de gravação da captura antes do backup e evita iniciar outro Setup durante uma instalação. Outros programas e cópias portáteis em caminhos distintos não são encerrados; bloqueios externos e falta de permissão continuam impedindo a substituição insegura.

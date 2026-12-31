@@ -98,10 +98,10 @@ class UpdatePanel:
         self.status.set("Modo automático ativo." if self.auto.get() else "Modo manual ativo.")
 
     def has_tasks(self):
-        return any(getattr(self.app,k,False) for k in ("running","local_running","depth_running","auto_query_busy","auto_chest_busy")) or getattr(self.app,"quantity_editor",None) is not None
+        return any(getattr(self.app,k,False) for k in ("running","local_running","depth_running","auto_query_busy","auto_chest_busy","_capture_control_busy")) or getattr(self.app,"quantity_editor",None) is not None
 
     def on_close(self):
-        if (self.busy or not self.file or not self.release or not self.auto.get()
+        if (updater.installer_running() or self.busy or not self.file or not self.release or not self.auto.get()
                 or self.has_tasks() or not updater.installed_executable()):
             return False
         self.install(on_exit=True)
@@ -109,6 +109,8 @@ class UpdatePanel:
 
     def install(self,on_exit=False):
         if self.busy or not self.file or not self.release:return
+        if updater.installer_running():
+            self.status.set("Já existe uma instalação do AMA em andamento.");return
         if sys.platform!="win32" or not getattr(sys,"frozen",False):
             self.status.set("Instale pelo EXE empacotado no Windows. O modo Python não executa o instalador.");return
         app=self.app
@@ -131,9 +133,7 @@ class UpdatePanel:
         self.install_dialog.grab_set()
         self.status.set("Criando backup…")
         def prepare():
-            thread=app.capture.thread
-            if thread and thread.is_alive():thread.join(timeout=8)
-            if thread and thread.is_alive():raise updater.UpdateError("A captura não encerrou a tempo. Tente novamente.")
+            updater.wait_capture_shutdown(app.capture)
             updater.verify_file(self.file,self.release)
             return updater.backup_user_data(self.root)
         self.work("backup",prepare)

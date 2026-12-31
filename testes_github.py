@@ -42,6 +42,11 @@ class Canal(unittest.TestCase):
         self.assertTrue(self.p.on_close())
         self.p.install.assert_called_once_with(on_exit=True)
 
+    @patch("ama_updater.installer_running",return_value=True)
+    def test_instalador_ja_aberto(self,running):
+        self.assertFalse(self.p.on_close())
+        self.p.install.assert_not_called()
+
     @patch("ama_updater.installed_executable",return_value=True)
     def test_aguarda(self,installed):
         self.p.app.running=True

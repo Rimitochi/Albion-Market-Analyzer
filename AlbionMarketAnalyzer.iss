@@ -24,6 +24,7 @@ WizardStyle=modern
 DisableWelcomePage=no
 CloseApplications=no
 RestartApplications=no
+SetupMutex=Local\AlbionMarketAnalyzer_Setup_A8F5E897
 [Languages]
 Name: "brazilianportuguese"; MessagesFile: "compiler:Languages\BrazilianPortuguese.isl"
 [Messages]
@@ -31,6 +32,7 @@ WelcomeLabel2=O AMA baixa atualizações do GitHub e as instala ao fechar o prog
 [Tasks]
 Name: "desktopicon"; Description: "Criar atalho na área de trabalho"; GroupDescription: "Atalhos:"; Flags: checkedonce
 [Files]
+Source: "ama_close_processes.ps1"; Flags: dontcopy
 Source: "dist\{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion
 [Icons]
 Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExe}"; WorkingDir: "{app}"; IconFilename: "{app}\{#AppExe}"
@@ -63,6 +65,32 @@ begin
   end;
 end;
 
+// The new installer also protects clients running any older AMA version.
+function CloseAMAProcesses(const Target: String): Boolean;
+var
+  ExitCode: Integer;
+  Script, Params: String;
+begin
+  Result := False;
+  try
+    Script := ExpandConstant('{tmp}\ama_close_processes.ps1');
+    if not FileExists(Script) then ExtractTemporaryFile('ama_close_processes.ps1');
+    Params := '-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' +
+      Script + '" -Target "' + Target + '"';
+    Log('AMA_CLOSE_BEGIN');
+    if not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+      Params, '', SW_HIDE, ewWaitUntilTerminated, ExitCode) then
+    begin
+      Log('AMA_CLOSE_EXEC_ERROR ' + IntToStr(ExitCode));
+      Exit;
+    end;
+    Log('AMA_CLOSE_EXIT ' + IntToStr(ExitCode));
+    Result := ExitCode = 0;
+  except
+    Log('AMA_CLOSE_ERROR');
+  end;
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Target: String;
@@ -70,20 +98,26 @@ var
 begin
   Result := '';
   Target := ExpandConstant('{app}\{#AppExe}');
-  if AMAFileReady(Target) then Exit;
+  if not FileExists(Target) then Exit;
   Log('AMA_WAIT_BEGIN ' + Target);
+  if not CloseAMAProcesses(Target) then
+  begin
+    Result := 'Não foi possível encerrar com segurança os processos do AMA. ' +
+      'Confira se você executou o AMA como administrador. Feche-o e tente novamente.';
+    Exit;
+  end;
+  // A different file owner (e.g. a transient scanner) is not an AMA
+  // process and must never be killed. Wait for that handle to be released.
   for Attempt := 1 to 240 do
   begin
-    Sleep(250);
     if AMAFileReady(Target) then
     begin
       Log('AMA_WAIT_END');
       Exit;
     end;
+    Sleep(250);
   end;
   Log('AMA_WAIT_TIMEOUT');
-  Result := 'O Windows ainda bloqueia o Albion Market Analyzer após 60 segundos. ' +
-    'Feche todas as janelas do AMA e confira o Gerenciador de Tarefas. ' +
-    'Se o problema continuar, reinicie o Windows e execute o instalador antes de abrir o AMA. ' +
-    'Verifique também a permissão de escrita em ' + Target;
+  Result := 'As instâncias identificadas do AMA foram encerradas, mas o Windows ' +
+    'ainda bloqueia o arquivo de instalação. Verifique as permissões ou reinicie o Windows e tente novamente.';
 end;

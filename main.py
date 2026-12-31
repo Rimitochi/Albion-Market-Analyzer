@@ -1546,7 +1546,8 @@ class IntegratedCapture:
             self.offer_dropped+=len(orders);self.rejected+=len(orders)
 
     def write_offers(self):
-        while not self.stop_event.is_set() or not self.offer_writes.empty():
+        while (not self.stop_event.is_set() or not self.offer_writes.empty() or
+               (self.thread is not None and self.thread.is_alive())):
             try:context,orders,seen=self.offer_writes.get(timeout=.3)
             except queue.Empty:continue
             try:

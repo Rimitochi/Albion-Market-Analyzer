@@ -170,6 +170,28 @@ class DownloadTests(unittest.TestCase):
         self.release=u.parse_release(manifest(data),REPO)
         self.assertEqual(self.download(data=data).stat().st_size,len(data))
 
+class ShutdownTests(unittest.TestCase):
+    def test_capture_writer_finishes_before_backup(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        order=[]
+        def worker(name):
+            obj=Mock()
+            obj.is_alive.side_effect=[True,False]
+            obj.join.side_effect=lambda *_:order.append(name)
+            return obj
+        capture=SimpleNamespace(thread=worker("capture"),offer_writer=worker("writer"))
+        u.wait_capture_shutdown(capture)
+        self.assertEqual(order,["capture","writer"])
+
+    def test_busy_writer_blocks_unsafe_backup(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        worker=Mock();worker.is_alive.return_value=True
+        capture=SimpleNamespace(thread=None,offer_writer=worker)
+        with self.assertRaisesRegex(u.UpdateError,"gravação"):
+            u.wait_capture_shutdown(capture,timeout=0)
+
 class BackupTests(unittest.TestCase):
     def test_sqlite_wal_and_config(self):
         with tempfile.TemporaryDirectory(prefix="AMA teste ç ") as d:
