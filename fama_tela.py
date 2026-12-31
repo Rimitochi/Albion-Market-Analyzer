@@ -2,6 +2,7 @@
 Nenhuma injeção, leitura de memória, pacote adicional ou interação com o jogo.
 """
 from dataclasses import dataclass
+from collections import Counter
 import shutil
 import os
 import subprocess
@@ -109,14 +110,14 @@ def find_candidates(image,scale=1.):
         if not _white_plus(white,l,cy,ch):continue
         # Keep the first numeric text beside the icon: bonuses farther to the
         # right remain distinguishable by their parenthesis or color.
-        x0=max(0,r-1);x1=min(w,round(r+ch*7.5))
+        x0=max(0,r-1);x1=min(w,round(r+ch*11.5))
         y0=max(0,round(cy-ch*.65));y1=min(h,round(cy+ch*.70))
         if x1-x0<5 or y1-y0<6:continue
         crop=image.crop((x0,y0,x1,y1));light=white.crop((x0,y0,x1,y1))
         # Do not submit an icon without readable foreground on its right.
         first=light.crop((0,0,min(light.width,round(ch*2.5)),light.height))
         if sum(first.histogram()[220:])<max(6,ch*.4):continue
-        sig=light.resize((24,8),Image.Resampling.BILINEAR).tobytes()
+        sig=light.crop((0,0,min(light.width,round(ch*7.5)),light.height)).resize((36,10),Image.Resampling.BILINEAR).tobytes()
         result.append(Candidate((l+r)/2,cy,ch,crop,sig))
     # Avoid processing large effect storms in the UI or creating unlimited OCR jobs.
     return sorted(result,key=lambda c:(c.y,c.x))[:MAX_CANDIDATES]
@@ -138,20 +139,33 @@ def parse_gain(text):
     return n
 
 def read_candidate(candidate,read):
-    # White foreground / black background; inversion gives the OCR engine
-    # familiar dark glyphs. The number remains unmodified, only contrast changes.
+    """Confirm the primary amount from two independently enhanced images.
+
+    A valid-looking OCR result is not sufficient: 57 can be read as 97 by
+    thresholding, for example. A third variant resolves disagreements; if no
+    two agree, a later visible frame can be tried instead of guessing a gain.
+    """
     crop=candidate.crop
-    light=_mask(crop,145)
-    bw=ImageOps.invert(light)
-    scaled=ImageOps.expand(bw.resize((bw.width*3,bw.height*3),Image.Resampling.LANCZOS),border=12,fill=255)
-    text=read(scaled)
-    n=parse_gain(text)
-    if n is not None:return n,str(text)[:160]
-    # Secondary attempt includes grayscale anti-aliasing and shadows.
     gray=ImageOps.autocontrast(ImageOps.grayscale(crop))
-    gray=ImageOps.expand(gray.resize((gray.width*3,gray.height*3),Image.Resampling.LANCZOS),border=8,fill=0)
-    text=read(gray)
-    return parse_gain(text),str(text)[:160]
+    def variants():
+        # Preserve anti-aliasing first. Never alter or invent glyphs.
+        yield ImageOps.expand(gray.resize((gray.width*3,gray.height*3),Image.Resampling.LANCZOS),border=8,fill=0)
+        light=_mask(crop,145)
+        bw=ImageOps.invert(light)
+        yield ImageOps.expand(bw.resize((bw.width*3,bw.height*3),Image.Resampling.LANCZOS),border=12,fill=255)
+        # Different contrast and scale for genuinely ambiguous OCR.
+        light=_mask(crop,123)
+        bw=ImageOps.invert(light)
+        yield ImageOps.expand(bw.resize((bw.width*4,bw.height*4),Image.Resampling.BICUBIC),border=16,fill=255)
+    votes=Counter();reads=[]
+    for image in variants():
+        raw=str(read(image) or '')[:150]
+        reads.append(raw.replace('\n',' '))
+        value=parse_gain(raw)
+        if value is None:continue
+        votes[value]+=1
+        if votes[value]>=2:return value,' | '.join(reads)[:340]
+    return None,'Leitura incerta: '+' | '.join(reads)[:320]
 
 def signature_distance(a,b):
     if len(a)!=len(b):return 255
@@ -166,30 +180,42 @@ class TrackGate:
         self.tracks={};self.serial=0;self.initial=True
     def observe(self,candidates,now,category):
         self.tracks={k:t for k,t in self.tracks.items() if now-t['seen']<=1.35}
-        unused=set(self.tracks);jobs=[]
-        for c in candidates:
-            matches=[]
-            for k in unused:
-                t=self.tracks[k];prev=t['candidate'];dt=max(.01,now-t['seen']);h=max(c.height,prev.height)
-                dx=abs(c.x-prev.x);dy=c.y-prev.y
+        # Match all candidates together, not in scan order. A camera move or
+        # floating animation can shift a number far away from its last x/y.
+        # Strong image similarity permits a displacement; weak similarity
+        # never does, and each existing track can match at most one candidate.
+        edges=[]
+        for i,c in enumerate(candidates):
+            for k,t in self.tracks.items():
+                prev=t['candidate'];dt=max(.01,now-t['seen']);h=max(c.height,prev.height,1)
+                dx=abs(c.x-prev.x)/h;dy=abs(c.y-prev.y)/h
                 diff=signature_distance(c.signature,prev.signature)
-                if dx<=h*1.7 and -h*(1.4+7*dt)<=dy<=h*1.0 and diff<=44:
-                    matches.append((dx/h+abs(dy)/h+diff/32,k))
-            if matches:
-                _,k=min(matches);unused.remove(k);t=self.tracks[k]
+                nearby=dx<=2.4 and dy<=2.0+7*dt and diff<=36
+                shifted=diff<=15 and dx<=18 and dy<=18 and dt<=1.35
+                if nearby or shifted:
+                    edges.append((dx+dy+diff/14,i,k))
+        assigned={};used=set()
+        for _,i,k in sorted(edges):
+            if i not in assigned and k not in used:assigned[i]=k;used.add(k)
+        jobs=[]
+        for i,c in enumerate(candidates):
+            if i in assigned:
+                k=assigned[i];t=self.tracks[k]
                 t.update(seen=now,candidate=c)
             else:
                 self.serial+=1;k=self.serial
-                # First visible frame is the baseline, not a newly earned reward.
                 t=self.tracks[k]={'candidate':c,'seen':now,'category':category,
                     'done':self.initial,'tries':0,'pending':False,'retry':now}
             if not t['done'] and not t['pending'] and t['tries']<3 and now>=t['retry']:
                 jobs.append((k,c,t['category']));t['pending']=True;t['tries']+=1;t['retry']=now+.35
         self.initial=False
-        # Bounded even with visual artifacts. Keep recent tracks first.
         if len(self.tracks)>MAX_TRACKS:
             for k in sorted(self.tracks,key=lambda k:self.tracks[k]['seen'])[:-MAX_TRACKS]:self.tracks.pop(k,None)
         return jobs
+    def resume_baseline(self):
+        # Switching to another app is not a new game reward.
+        self.initial=True
+
     def result(self,k,success):
         t=self.tracks.get(k)
         if t is not None:
@@ -261,6 +287,7 @@ class Monitor:
                     except queue.Empty:break
                 hwnd=self.foreground()
                 if not hwnd:
+                    self.gate.resume_baseline()
                     self.state('Aguardando Albion em primeiro plano…');self.stop.wait(.60);continue
                 im=self.grab(hwnd);w,h=im.size
                 box=tuple(round(v*d) for v,d in zip(self.roi,(w,h,w,h)))

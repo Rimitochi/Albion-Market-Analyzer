@@ -147,6 +147,21 @@ class FameTests(unittest.TestCase):
         tracker.read("",None,{});tracker.read("",None,{})
         self.assertEqual(tracker.read("",None,icons),icons)
 
+    def test_screen_batch_retry_and_correction(self):
+        s=f.new_session("west","Hero","pve","Dia",multi=True,mode="ocr",now=1000)
+        events=[(1,"pve",761618,"761,618 | 761,618",1100),(2,"gathering",57,"57 | 97 | 57",1101)]
+        s=f.apply_screen_batch(s,events)
+        self.assertEqual((f.gain(s,"pve"),f.gain(s,"gathering")),(761618,57))
+        self.assertEqual(f.apply_screen_batch(s,events),s)
+        removed=f.undo_screen_event(s,1)
+        self.assertEqual((f.gain(removed,"pve"),f.gain(removed,"gathering")),(0,57))
+        self.assertTrue(removed["screen_log"][0]["undone"])
+        self.assertEqual(f.apply_screen_batch(removed,events),removed)
+        with self.assertRaises(ValueError):f.undo_screen_event(removed,1)
+        with tempfile.TemporaryDirectory() as d:
+            store=f.FameStore(d);store.save(removed)
+            self.assertEqual(store.history()[0],removed)
+
     def test_finished_session_is_frozen(self):
         s = f.finish(f.observe(self.start(), snap(120000), now=1600), now=2200)
         self.assertEqual(f.duration(s, 10000), 1200)

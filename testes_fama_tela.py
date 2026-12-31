@@ -31,7 +31,27 @@ class FameScreen(unittest.TestCase):
         self.assertFalse(ft.find_candidates(notification(plus=False)))
         c=candidates[0]
         self.assertEqual(ft.read_candidate(c,Mock(return_value='761,618 (350,169 +20%)'))[0],761618)
-        self.assertEqual(ft.read_candidate(c,Mock(side_effect=['?', '761.618 (350.169)']))[0],761618)
+        self.assertEqual(ft.read_candidate(c,Mock(side_effect=['?', '761.618 (350.169)', '761,618 (350,169)']))[0],761618)
+
+    def test_confirmation_rejects_single_bad_value(self):
+        c=ft.find_candidates(notification("57"))[0]
+        self.assertEqual(ft.read_candidate(c,Mock(side_effect=['57 (30)', '97 (30)', '57 (30)']))[0],57)
+        self.assertIsNone(ft.read_candidate(c,Mock(side_effect=['57 (30)', '97 (30)', '87 (30)']))[0])
+        self.assertIsNone(ft.read_candidate(c,Mock(side_effect=['57', '?', 'garbage']))[0])
+
+    def test_camera_motion_and_resume_dont_repeat(self):
+        c=ft.find_candidates(notification())[0]
+        def move(x,y):return ft.Candidate(x,y,c.height,c.crop,c.signature)
+        g=ft.TrackGate();g.observe([],0,'pve')
+        k=g.observe([c],.28,'pve')[0][0];g.result(k,True)
+        self.assertFalse(g.observe([move(c.x+90,c.y+80)],.56,'pve'))
+        self.assertFalse(g.observe([move(c.x+140,c.y-60)],.84,'pve'))
+        # Two identical notifications simultaneously are still two rewards.
+        jobs=g.observe([move(c.x+140,c.y-60),move(c.x+140,c.y+35)],1.12,'pve')
+        self.assertEqual(len(jobs),1)
+        g.result(jobs[0][0],True)
+        g.resume_baseline()
+        self.assertFalse(g.observe([c],5,'pve'))
 
     def test_amount_parser(self):
         for text,value in [('761,618 (350,169 253,872 +20%)',761618),('1.462(162)',1462),

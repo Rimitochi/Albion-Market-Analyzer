@@ -226,6 +226,46 @@ def add_manual(session, amount, now=None, metric=None):
     return new
 
 
+# Keep a short, durable audit trail, not an unbounded list of screenshots.
+SCREEN_LOG_LIMIT=200
+SCREEN_SEEN_LIMIT=4096
+
+def apply_screen_batch(session,events):
+    """Atomically apply confirmed OCR events by ID. A UI retry is idempotent."""
+    if session["mode"]!="ocr" or session["state"]!="active":
+        raise ValueError("Nenhuma sessão de tela ativa.")
+    new=deepcopy(session)
+    seen=list(new.get("screen_ids",[]));known=set(seen)
+    log=list(new.get("screen_log",[]))
+    for serial,key,amount,raw,stamp in events:
+        if type(serial) is not int or serial<=0 or key not in ("pve","gathering"):
+            raise ValueError("Leitura de fama inválida.")
+        if serial in known:continue
+        n=positive_input(amount)
+        total=nonnegative((new["latest"].get(key) or 0)+n)
+        if total is None:raise ValueError("Total de fama excede o limite.")
+        new["latest"][key]=total;new["last"]=max(new["last"],float(stamp))
+        new["samples"]+=1
+        known.add(serial);seen.append(serial)
+        log.append({"id":serial,"metric":key,"amount":n,"raw":str(raw)[:340],"stamp":float(stamp),"undone":False})
+        new["last_note"]="Leitura confirmada: "+str(n)+" • "+METRICS[key]
+    new["screen_ids"]=seen[-SCREEN_SEEN_LIMIT:]
+    new["screen_log"]=log[-SCREEN_LOG_LIMIT:]
+    return new
+
+def undo_screen_event(session,serial):
+    if session["mode"]!="ocr" or session["state"]!="active":
+        raise ValueError("Só é possível corrigir a sessão de tela ativa.")
+    new=deepcopy(session)
+    row=next((r for r in new.get("screen_log",[]) if r["id"]==serial),None)
+    if not row or row.get("undone"):raise ValueError("Leitura não encontrada ou já removida.")
+    key=row["metric"]
+    if gain(new,key)<row["amount"]:raise ValueError("O lançamento excede o total desta categoria.")
+    new["latest"][key]-=row["amount"];row["undone"]=True
+    new["last_note"]="Leitura "+str(serial)+" retirada manualmente."
+    return new
+
+
 def gain(session, metric=None):
     key = metric or session["metric"]
     a, b = session["baseline"].get(key), session["latest"].get(key)

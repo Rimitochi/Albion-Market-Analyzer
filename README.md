@@ -132,6 +132,7 @@ para a atividade (Avalon, masmorra, mundo aberto, etc.).
   sozinho não distingue a atividade. Pode perder avisos rápidos ou com OCR
   ilegível. O primeiro quadro é referência contra repetição. Não é uma medição
   garantida do jogo; não usa dados da memória nem emite comandos.
+- **Leituras da tela:** o valor só é lançado quando dois tratamentos de contraste concordam. Uma leitura divergente fica sem lançamento; pode ser tentada novamente nos quadros seguintes. A aba guarda os 200 últimos lançamentos confirmados, com o texto do OCR e opção de retirar um lançamento errado da sessão ativa. Os totais antigos não são alterados automaticamente. A leitura visual continua aproximada; a API fornece os contadores do perfil quando atualizados.
 - **Manual:** permite somar fama por categoria na mesma sessão. Combate e Coleta
   têm cartões próprios de ganho e taxa/hora (tempo total da sessão). Lançamentos
   manuais também podem complementar a leitura visual. API e captura visual

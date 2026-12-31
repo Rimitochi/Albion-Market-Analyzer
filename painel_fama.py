@@ -72,15 +72,18 @@ class FamePanel:
         self.notebook.pack(fill="both", expand=True, pady=(8, 0))
         self.session_page = ttk.Frame(self.notebook, padding=10)
         self.history_page = ttk.Frame(self.notebook, padding=10)
+        self.readings_page = ttk.Frame(self.notebook, padding=10)
         self.notebook.add(self.session_page, text="Sessão")
         self.notebook.add(self.history_page, text="Histórico")
+        self.notebook.add(self.readings_page,text="Leituras da tela")
         self.status = tk.StringVar(w, value="Inicie uma sessão. No modo Tela, o personagem é opcional.")
         self.session_ui()
         self.history_ui()
-        self.notebook.bind("<<NotebookTabChanged>>", lambda e: self.render_history()
-                           if self.notebook.select() == str(self.history_page) else None)
+        self.readings_ui()
+        self.notebook.bind("<<NotebookTabChanged>>", self.tab_changed)
         ttk.Label(frame, textvariable=self.status, wraplength=700, justify="left").pack(fill="x", pady=(5, 0))
         self.render_history()
+        self.render_readings()
         if self.history_rows:
             recent=next(iter(self.history_rows.values()))
             if recent.get("name")!="Sessão local":self.name.set(recent.get("name",""))
@@ -122,7 +125,7 @@ class FamePanel:
         self.end_button = ttk.Button(row2, text="Encerrar", command=self.end)
         self.end_button.pack(side="left", anchor="s")
         self.mode.trace_add("write", lambda *_: self.controls())
-        ttk.Label(p, text="Tela: lê o número principal ao lado do ícone vermelho de fama, sem somar os bônus. "
+        ttk.Label(p, text="Tela: lê o número principal ao lado do ícone vermelho de fama, sem somar os bônus. Duas leituras precisam concordar. "
                          "Escolha Combate ou Coleta conforme sua atividade. API: separa categorias pelos totais do perfil, mas pode atrasar.",
                   wraplength=850, justify="left").pack(anchor="w", pady=4)
         line=ttk.Frame(p);line.pack(fill="x",pady=4)
@@ -185,12 +188,75 @@ class FamePanel:
                          "— = sem dados. Fama/h após 1 minuto. Fechar esta janela mantém a sessão ativa; fechar o AMA encerra.",
                   wraplength=680, justify="left").pack(fill="x", pady=4)
 
+    def tab_changed(self,event=None):
+        selected=self.notebook.select()
+        if selected==str(self.history_page):self.render_history()
+        elif selected==str(self.readings_page):self.render_readings()
+
+    def readings_ui(self):
+        p=self.readings_page
+        ttk.Label(p,text="Últimas 200 leituras confirmadas da sessão. Confira os valores individuais e retire os lançamentos incorretos.",wraplength=800).pack(fill="x",pady=(0,6))
+        frame=ttk.Frame(p);frame.pack(fill="both",expand=True)
+        cols=("time","category","amount","state","raw")
+        self.readings_tree=ttk.Treeview(frame,columns=cols,show="headings",selectmode="browse")
+        for key,label,width in zip(cols,("Horário","Categoria","Fama","Estado","OCR (duas ou três leituras)"),(85,140,100,90,420)):
+            self.readings_tree.heading(key,text=label)
+            self.readings_tree.column(key,width=width,minwidth=65,anchor="e" if key=="amount" else "w")
+        sy=ttk.Scrollbar(frame,orient="vertical",command=self.readings_tree.yview)
+        self.readings_tree.configure(yscrollcommand=sy.set)
+        self.readings_tree.pack(side="left",fill="both",expand=True);sy.pack(side="right",fill="y")
+        self.readings_note=tk.StringVar(self.window,value="Sem leituras.")
+        ttk.Label(p,textvariable=self.readings_note,wraplength=800).pack(fill="x",pady=4)
+        self.undo_button=ttk.Button(p,text="Retirar lançamento selecionado",command=self.undo_reading,state="disabled")
+        self.undo_button.pack(anchor="w")
+        self.readings_tree.bind("<<TreeviewSelect>>",lambda e:self.reading_controls())
+        self.reading_source=None
+
+    def render_readings(self):
+        if not hasattr(self,"readings_tree"):return
+        source=self.reading_source if self.reading_source and not self.active else self.displayed
+        rows=source.get("screen_log",[]) if source and source.get("mode")=="ocr" else []
+        sig=(source["id"] if source else None,tuple((r["id"],r.get("undone",False)) for r in rows))
+        if sig!=getattr(self,"_readings_signature",None):
+            sel=self.readings_tree.selection()
+            self.readings_tree.delete(*self.readings_tree.get_children())
+            for r in reversed(rows):
+                self.readings_tree.insert("","end",iid=str(r["id"]),values=(datetime.fromtimestamp(r["stamp"]).strftime("%H:%M:%S"),fm.METRICS[r["metric"]],number(r["amount"]),"Retirado" if r.get("undone") else "Confirmado",r["raw"]))
+            if sel and self.readings_tree.exists(sel[0]):self.readings_tree.selection_set(sel[0])
+            self._readings_signature=sig
+        self.readings_note.set(f"{len(rows)} lançamento(s) recentes • leituras divergentes não somadas." if rows else "Nenhuma leitura individual nesta sessão. Sessões antigas não têm este detalhamento.")
+        self.reading_controls()
+
+    def reading_controls(self):
+        sel=self.readings_tree.selection()
+        rows=self.active.get("screen_log",[]) if self.active and self.active["mode"]=="ocr" else []
+        self.undo_button.configure(state="normal" if sel and any(str(r["id"])==sel[0] and not r.get("undone") for r in rows) else "disabled")
+
+    def undo_reading(self):
+        sel=self.readings_tree.selection()
+        if not sel or not self.active or self.active["mode"]!="ocr":return
+        try:
+            if not messagebox.askyesno("Corrigir fama","Retirar somente esta leitura da sessão? O registro ficará marcado como retirado.",parent=self.window):return
+            self.persist(fm.undo_screen_event(self.active,int(sel[0])),live=True)
+            self.status.set("Lançamento retirado; total corrigido.")
+        except Exception as exc:self.status.set("Não foi possível corrigir: "+str(exc)[:180])
+
+    def open_history_readings(self):
+        sel=self.history_tree.selection()
+        if not sel:return
+        if self.active:
+            self.status.set("Encerre a sessão atual antes de examinar as leituras de outra sessão.");return
+        self.reading_source=self.history_rows.get(sel[0])
+        self.notebook.select(self.readings_page)
+        self.render_readings()
+
     def history_ui(self):
         p = self.history_page
         bar = ttk.Frame(p)
         bar.pack(fill="x")
         ttk.Label(bar, text="Sessões guardadas neste computador").pack(side="left")
         ttk.Button(bar, text="Recarregar", command=self.render_history).pack(side="right")
+        ttk.Button(bar,text="Ver leituras da sessão",command=self.open_history_readings).pack(side="right",padx=6)
         box = ttk.Frame(p)
         box.pack(fill="both", expand=True, pady=6)
         cols = ("date", "name", "activity", "source", "metric", "gain", "rate", "time", "state")
@@ -294,8 +360,10 @@ class FamePanel:
         self.store.save(session,timeout=.15 if live else 3)
         self.active = session if active else None
         self.displayed = session
+        self.reading_source=None
         if not live or self.notebook.select()==str(self.history_page):self.render_history()
         self.render()
+        if self.notebook.select()==str(self.readings_page):self.render_readings()
 
     def start(self):
         if self.busy or self.active is not None or self.screen_test_until or getattr(self.app, "_update_installing", False):
@@ -415,7 +483,7 @@ class FamePanel:
             self.screen_health=data
             self.screen_diag.set(f"Captura: {data['frames']} • ícones candidatos: {data.get('candidatos',0)} • fila OCR: {data['fila']} • descartes: {data['descartes']}")
         elif kind=="read":
-            self.screen_debug.set("Última leitura: "+str(data))
+            self.screen_debug.set("Não somada: "+str(data))
         elif kind=="gain":
             serial,category,amount,raw=data
             if serial in self.screen_seen:return
@@ -423,16 +491,15 @@ class FamePanel:
             if len(self.screen_seen)>4096:self.screen_seen=set(sorted(self.screen_seen)[-2048:])
             detail=f"Última leitura: +{number(amount)} • {fm.METRICS.get(category,'não classificada')}"
             self.screen_debug.set(detail)
-            if not ident.startswith("test:") and category in fm.METRICS:self.screen_pending.append((category,amount))
+            if not ident.startswith("test:") and category in fm.METRICS:self.screen_pending.append((serial,category,amount,raw,time.time()))
             if ident.startswith("test:"):self.status.set("Teste: valor identificado; nenhuma fama registrada.")
 
     def flush_screen(self):
         if not self.screen_pending or not self.active or self.active["mode"]!="ocr":return
-        pending=list(self.screen_pending);updated=self.active
+        pending=list(self.screen_pending[:80])
         try:
             # One durable write per UI tick, not one query/redraw per popup.
-            for cat,amount in pending:updated=fm.add_manual(updated,amount,metric=cat)
-            updated["last_note"]="Última leitura de tela: +"+number(pending[-1][1])+" • "+fm.METRICS[pending[-1][0]]
+            updated=fm.apply_screen_batch(self.active,pending)
             self.persist(updated,live=True)
             del self.screen_pending[:len(pending)]
             self.status.set("Fama visível registrada e salva.")
