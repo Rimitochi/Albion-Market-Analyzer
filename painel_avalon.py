@@ -880,6 +880,14 @@ class AvalonPanel:
         self.library_cancel.set()
         self.close_portal_preview()
         self.ocr_session.close()
+        self.ocr_generation+=1
+        if self.window is not None:
+            for attr in ('tick_id','preview_job','resize_job','filter_job'):
+                ident=getattr(self,attr,None)
+                if ident is not None:
+                    try:self.window.after_cancel(ident)
+                    except tk.TclError:pass
+                    setattr(self,attr,None)
 
     def open_source(self):
         if self.selected in self.base:

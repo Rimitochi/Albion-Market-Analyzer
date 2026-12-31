@@ -3132,9 +3132,23 @@ def market_ui_meta(rows):
         observed+=r.get('depth_report') is not None
     return reps,observed
 
+def cancel_tk_timers(tcl):
+    """Cancel scheduled scripts, leaving each widget to delete its own Tcl commands.
+
+    Tkinter's after_cancel deletes the script via the widget on which it is
+    called. Calling root.after_cancel for a child's timer then leaves the
+    child's command registry stale, so later widget destruction can fail.
+    """
+    for ident in tcl.splitlist(tcl.call('after','info')):
+        try:tcl.call('after','cancel',ident)
+        except tk.TclError:pass
+
+
 class App(tk.Tk):
     def __init__(self):
         super().__init__(); self.title('Albion Market Analyzer V'+AMA_LABEL+' (experimental)'); self.geometry('1550x860'); self.minsize(1000,640)
+        self._closing=False
+        _CANCEL.clear() # a new application instance must not inherit an old cancellation
         try:
             icon_path=Path(getattr(sys,'_MEIPASS',Path(__file__).resolve().parent))/'AMA.ico'
             if sys.platform=='win32' and icon_path.is_file():self.iconbitmap(default=str(icon_path))
@@ -3548,10 +3562,11 @@ class App(tk.Tk):
         jobs.append(worker);self._local_ui_jobs=jobs;worker.start()
 
     def close(self):
-        if getattr(self,'_update_installing',False):return
+        if self._closing or getattr(self,'_update_installing',False):return
         if hasattr(self,'update_panel'):
             if self.update_panel.on_close():return
             self.update_panel.cancel.set()
+        self._closing=True
         if hasattr(self,'avalon_panel'):self.avalon_panel.shutdown()
         if hasattr(self,'fame_panel'):self.fame_panel.shutdown()
         if self.__dict__.get('_filter_cancel',None) is not None:self._filter_cancel.set()
@@ -3562,9 +3577,7 @@ class App(tk.Tk):
         end=time.monotonic()+1.5
         for job in self.__dict__.get('_local_ui_jobs',[]):
             if job.is_alive():job.join(max(0.,end-time.monotonic()))
-        for ident in self.tk.splitlist(self.tk.call('after','info')):
-            try:self.after_cancel(ident)
-            except tk.TclError:pass
+        cancel_tk_timers(self.tk)
         self.destroy()
     def request_capture_control(self,action,*args):
         # Capture may be holding its mutex while committing a confirmed trade.
@@ -4235,7 +4248,7 @@ class App(tk.Tk):
                                 self.detail_stale=True;self.detail_notice.configure(text='A operação deixou de estar disponível após novas cotações. Volte ao mercado para escolher outra.')
                 elif kind=='sources':self.source_report=data
                 elif kind=='status':
-                    if not _CANCEL.is_set():self.status.set(data)
+                    if not self.running or not _CANCEL.is_set():self.status.set(data)
                 elif kind=='error':
                     self.finish_update();self.freshness.set('Lista anterior/parcial — atualização falhou');self.status.set('Falha na atualização');messagebox.showerror('Erro',data)
                 elif kind=='cancelled':

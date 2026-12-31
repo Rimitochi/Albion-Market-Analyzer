@@ -128,12 +128,13 @@ def parse_gain(text):
     s=line[0].strip().lstrip('+').strip()
     # WinRT may split thousands with a space or the regional decimal separator.
     # Reject ambiguous OCR instead of silently guessing missing digits.
-    m=re.match(r'^([0-9]{1,3}(?:[.,\s][0-9]{3})+|[0-9]{1,10})(?=$|\s|\()',s)
+    m=re.match(r'^([0-9]{1,3}(?:(?:\s*[.,]\s*|\s+)[0-9]{3})+|[0-9]{1,10})(?=$|\s|\()',s)
     if not m:return None
     digits=re.sub(r'[.,\s]','',m.group(1))
     n=int(digits)
     if len(digits)>10 or not 0<n<=MAX_GAIN:return None
-    if re.match(r'^\s*%',s[m.end():]):return None
+    # A malformed separator is not permission to accept a truncated prefix.
+    if re.match(r'^\s*(?:%|[.,])',s[m.end():]):return None
     return n
 
 def read_candidate(candidate,read):

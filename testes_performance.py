@@ -156,11 +156,31 @@ class Performance(unittest.TestCase):
         self.assertEqual(reps,{'other':'T4_BAG_0'});self.assertEqual(count,0)
         self.assertIs(loaded[0]['detail'],loaded[1]['detail'])
 
+    def test_cancel_timers_does_not_delete_child_commands(self):
+        import tkinter as tk
+        root=tk.Tcl()
+        child=tk.Misc()
+        child.tk=root.tk
+        child._tclCommands=[]
+        called=[]
+        timer=child.after(1000,lambda:called.append(True))
+        script=root.tk.splitlist(root.tk.call('after','info',timer))[0]
+        m.cancel_tk_timers(root.tk)
+        self.assertEqual(root.tk.splitlist(root.tk.call('after','info')),())
+        self.assertIn(script,child._tclCommands)
+        self.assertTrue(root.tk.call('info','commands',script))
+        # Widget destruction may now delete its own command without TclError.
+        child.destroy()
+        self.assertFalse(root.tk.call('info','commands',script))
+        self.assertFalse(called)
+
     @unittest.skipUnless(sys.platform=='win32' or os.getenv('DISPLAY'),'Interface Tk')
     def test_tk_recovers_delivery_and_capture_lock(self):
         with tempfile.TemporaryDirectory() as d,patch.multiple(m,ROOT=Path(d),CONFIG=Path(d)/'config.json',CACHE_DB=Path(d)/'db'),patch.object(m.App,'request_tree_icon'),patch.object(m.App,'request_icon'),patch.object(m.IntegratedCapture,'start'),patch.object(m.App,'restore_snapshot'):
+            m._CANCEL.set() # simulate an already-closed previous app
             app=m.App();done=threading.Event()
             try:
+                self.assertFalse(m._CANCEL.is_set())
                 self.assertFalse(app.live_enabled.get()) # no full-market recalc when idle
                 with patch.object(app,'apply_purchase_view',side_effect=RuntimeError('synthetic callback')):
                     app.messages.put(('purchase_view',None))

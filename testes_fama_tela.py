@@ -35,9 +35,9 @@ class FameScreen(unittest.TestCase):
 
     def test_amount_parser(self):
         for text,value in [('761,618 (350,169 253,872 +20%)',761618),('1.462(162)',1462),
-                           ('42',42),('1 000',1000),(' + 35 ',35),('1234 20%',1234)]:
+                           ('761 ,618 (350,',761618),('761 , 618 (350,169)',761618),('1 234 567',1234567),('42',42),('1 000',1000),(' + 35 ',35),('1234 20%',1234)]:
             self.assertEqual(ft.parse_gain(text),value,text)
-        for text in ('+20%','+ 20 %','350,16','0','1,2','1.2','fama 200','1O0','123456789012345','', '-10'):
+        for text in ('+20%','+ 20 %','350,16','350 ,16','350 ,','0','1,2','1.2','fama 200','1O0','123456789012345','', '-10'):
             self.assertIsNone(ft.parse_gain(text),text)
 
     def test_track_movement_flicker_and_same_amount_twice(self):
