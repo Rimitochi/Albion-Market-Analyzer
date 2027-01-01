@@ -111,6 +111,12 @@ o jogo. O AMA não garante que ferramentas de terceiros sejam aprovadas.
   prioridade para o portal sob o mouse e cache limitado. Em Revisar prints, selecione um para
   conferir, atribuir nome e salvar; Ctrl/Shift permitem selecionar vários e excluir
   somente os pendentes, com confirmação.
+- O painel de detalhes do catálogo usa a mesma identidade visual do mapa:
+  título com tier, informações de captura, grupos com ícones próprios para
+  recursos grandes/pequenos, baús e masmorras, e barra de ações adaptável à
+  largura da janela. Os números representam o catálogo estático; zero é
+  diferente de dado desconhecido (—). As notas completas continuam em
+  Notas e tiers; a linha do painel é um resumo para preservar espaço do mapa.
 - As opções de captura de tela são desligadas ao fechar a janela Avalon.
   Ao reabrir o catálogo, as opções anteriores são restauradas. Consulte o suporte do jogo sobre a permissão para reconhecimento automático
   de tela antes de ativá-las. Nenhuma consulta comprova que um baú esteja

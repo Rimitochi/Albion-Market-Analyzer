@@ -14,6 +14,7 @@ import avalon as av
 import avalon_windows as win
 import avalon_vision as vision
 import avalon_preview as portal_art
+from avalon_details import MapInfo, IconBank, ActionBar
 from avalon_auto import HoverGate, Calibration, Drafts
 
 class AvalonPanel:
@@ -153,18 +154,21 @@ class AvalonPanel:
         self.tree.bind('<<TreeviewSelect>>',self.choose)
         self.tree.bind('<Double-1>',lambda e:self.return_catalog() if self.selected is not None else None)
         self.title=tk.StringVar(master=w,value='Selecione um mapa')
-        self.detail=tk.StringVar(master=w,value='G = spots grandes  •  P = spots pequenos')
-        ttk.Label(right,textvariable=self.title,style='Title.TLabel').pack(anchor='w')
-        ttk.Label(right,textvariable=self.detail,wraplength=720,justify='left').pack(fill='x',anchor='w',pady=(4,3))
-        bar=ttk.Frame(right);bar.pack(fill='x',pady=3)
-        self.actual=tk.BooleanVar(master=w,value=False)
-        ttk.Checkbutton(bar,text='Imagem original',variable=self.actual,command=self.draw).pack(side='left')
-        ttk.Button(bar,text='Ver imagem/fonte online',command=self.open_source).pack(side='left',padx=4)
-        ttk.Button(bar,text='Anotações e tiers',command=self.notes).pack(side='left')
-        ttk.Button(bar,text='Voltar ao catálogo',command=self.return_catalog).pack(side='left',padx=4)
-        ttk.Button(bar,text='Descartar print',command=self.discard_capture).pack(side='left')
-        preview=ttk.Frame(right);preview.pack(fill='both',expand=True)
+        self.detail=tk.StringVar(master=w,value='')
         self.map_background=ttk.Style(w).lookup('TFrame','background') or '#d8b995'
+        self.detail_icons=IconBank(w)
+        self.info=MapInfo(right,self.detail_icons,self.map_background)
+        self.info.pack(fill='x',anchor='w',pady=(0,4))
+        self.info.show()
+        self.actual=tk.BooleanVar(master=w,value=False)
+        self.action_bar=ActionBar(right,self.detail_icons,self.actual,self.draw,(
+            ('online','Fonte online',self.open_source),
+            ('notes','Notas e tiers',self.notes),
+            ('back','Catálogo',self.return_catalog),
+            ('trash','Descartar print',self.discard_capture),
+        ))
+        self.action_bar.pack(fill='x',pady=(0,3))
+        preview=ttk.Frame(right);preview.pack(fill='both',expand=True)
         self.canvas=tk.Canvas(preview,bg=self.map_background,highlightthickness=0,borderwidth=0,relief='flat')
         self.canvas.pack(fill='both',expand=True)
         self.canvas.bind('<ButtonPress-1>',lambda e:self.canvas.scan_mark(e.x,e.y))
@@ -271,21 +275,12 @@ class AvalonPanel:
 
     def load_selected(self):
         if self.selected not in self.records:
-            self.image=None;self.title.set('Selecione um mapa');self.detail.set('');self.status.set('Nenhum mapa selecionado.');self.draw();return
+            self.image=None;self.title.set('Selecione um mapa');self.detail.set('')
+            self.info.show();self.status.set('Nenhum mapa selecionado.');self.draw();return
         key=self.selected;row=self.records[key];self.sequence+=1;self.reviewing=False
         self.image=None;self.draw()
-        self.title.set(row['name']+'  •  '+row.get('tier','?')+'  •  Azuis: '+str(row.get('chests',{}).get('blue','?')))
-        def counts(field,labels):
-            data=row.get(field,{})
-            return '  •  '.join(f'{n} {labels[k]}' for k,n in data.items() if k in labels and n) or ('Nenhum catalogado' if data else 'Desconhecidos')
-        metadata=self.archive.local.get(key,{})
-        note=metadata.get('notes','')
-        flags=[]
-        if row.get('type','').startswith('TUNNEL_HIDEOUT'):flags.append('Zona de abrigo')
-        if row.get('brecilien'):flags.append('Brecilien (referência estática)')
-        if metadata.get('captures'):flags.append(f"{metadata['captures']} captura(s) • última {metadata.get('last_capture','')[:10]}")
-        flag_text='  •  '.join(flags)
-        self.detail.set((flag_text+'\n' if flags else '')+'Grandes: '+av.spot_summary(row,'big')+'\nPequenos: '+av.spot_summary(row,'small')+'\nBaús: '+counts('chests',av.CHESTS)+'  |  DGs: '+counts('dungeons',av.DUNGEONS)+('\nNotas: '+note if note else ''))
+        self.title.set(row['name']);self.detail.set('')
+        self.info.show(row,self.archive.local.get(key,{}))
         if self.preview_job is not None:
             self.window.after_cancel(self.preview_job);self.preview_job=None
         if self.archive.has(key):
@@ -499,7 +494,9 @@ class AvalonPanel:
                         if self.review_window is not None and self.review_window.winfo_exists():
                             if self.review_tree.selection()==('memory',) and not self.review_name.get():self.review_name.set(self.capture_name)
                             if self.review_tree.exists('memory'):self.review_tree.item('memory',values=(self.capture_name,))
-                        if self.reviewing:self.title.set('Revisar captura — '+self.capture_name)
+                        if self.reviewing:
+                            self.title.set('Revisar captura — '+self.capture_name)
+                            self.info.show(heading=self.title.get(),message=self.detail.get())
                         self.status.set('Nome sugerido pelo OCR. Confirme em Salvar captura.')
                     else:self.show_portal(found[0])
                 elif key!='hover':
@@ -988,6 +985,7 @@ class AvalonPanel:
         self.sequence+=1;self.image=self.pending;self.reviewing=True
         self.title.set('Revisar captura — '+(self.capture_name or 'nome a confirmar'))
         self.detail.set('Confirme a imagem e o nome. Após salvar, ela passará a integrar seu acervo local.')
+        self.info.show(heading=self.title.get(),message=self.detail.get())
         self.status.set('Captura pendente. Salve ou volte ao catálogo.')
         self.draw()
 
