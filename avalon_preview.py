@@ -2,8 +2,9 @@
 from pathlib import Path
 import os
 from functools import lru_cache
-from PIL import Image, ImageDraw, ImageFont, ImageChops, ImageOps
+from PIL import Image, ImageDraw, ImageFont, ImageChops
 import avalon_vision as vision
+import avalon_fit as fit
 import avalon as av
 from avalon_details import glyph
 
@@ -58,10 +59,19 @@ def _diamond_source(image):
             if distance<.78:inside.append(not background(px[x,y]))
     return sum(outside)/len(outside)>.985 and sum(inside)/len(inside)>.40
 
-def map_art(image):
+def map_art(image,reference=False):
     """Remove the old screenshot frame when detected. Never modify the archive.
     Unshaped/rectangular reference art is fitted intact, not blindly clipped.
     """
+    geometry=fit.alpha_geometry(image) or fit.inner_geometry(image)
+    if geometry is not None:
+        if reference and not fit.complete_reference(image,geometry):return None,False
+        return fit.aligned_art(image,geometry),True
+    # A source without a verifiable outline is not a reliable reference.
+    # Keep original local/imported images available for review instead.
+    if reference:
+        trimmed=vision.trim_neutral_padding(image).convert('RGBA')
+        return (trimmed,True) if _diamond_source(trimmed) else (None,False)
     found=vision.visible_map_bounds(image,preview=True)
     if found:
         (l,t,r,b),_=found
@@ -106,23 +116,26 @@ def _spot_layout(row,width,scale=2):
     # Padding above/below plus one compact row per group that fits.
     return rows,font,icon_size,gap,line_h,round((len(rows)*line_h+8*scale)/scale)
 
-def render_portal_card(image,row,width=420):
+def render_portal_card(image,row,width=420,reference=False):
     """Original cartographer's compass frame: wide amber rim, clear terrain
     and a single compact identification strip below. Shared by both previews.
     Only the supplied map is used; no game HUD, icons or artwork are added.
     """
     width=max(224,min(720,int(width)));scale=2;W=width*scale
-    art,shaped=map_art(image)
-    ratio=art.height/art.width
-    map_h=round(width*max(.54,min(.80,ratio if shaped else .68)))
+    art,shaped=map_art(image,reference=reference)
+    missing=art is None
+    ratio=art.height/art.width if art is not None else .68
     margin=max(6,round(width*.022))
+    rim_px=max(12,round(width*.050))
+    inner_width=width-2*margin-2*rim_px
+    map_h=round(max(width*.48,min(width*.88,inner_width*max(.50,min(.76,ratio))+margin+2+2*rim_px*.78))) if shaped else round(width*.68)
     # A single strip under the map replaces the former top/bottom panels.
     spot_rows,spot_font,spot_icon,spot_gap,spot_line,spot_extra=_spot_layout(row,width,scale)
     foot=max(49,round(width*.14));height=map_h+foot+spot_extra+margin+3;H=height*scale
     im=Image.new('RGBA',(W,H),(0,0,0,0));d=ImageDraw.Draw(im)
     cx=W/2;top=margin*scale;bottom=(map_h-2)*scale
     outer=(margin*scale,top,W-margin*scale,bottom)
-    rim=max(12,round(width*.050))*scale
+    rim=rim_px*scale
     def inset(box,x,y):
         return (box[0]+x,box[1]+y,box[2]-x,box[3]-y)
     inner=inset(outer,rim,rim*.78)
@@ -136,8 +149,10 @@ def render_portal_card(image,row,width=420):
     d.polygon(diamond(inset(inner,-2*scale,-2*scale),.034),fill='#76502e')
     d.polygon(diamond(inner,.034),fill='#302a3b')
     iw,ih=max(1,round(inner[2]-inner[0])),max(1,round(inner[3]-inner[1]))
-    if shaped:
-        resized=ImageOps.contain(art,(iw,ih),Image.Resampling.LANCZOS)
+    if missing:
+        resized=None
+    elif shaped:
+        resized=art.resize((iw,ih),Image.Resampling.LANCZOS)
         mask=Image.new('L',resized.size)
         ImageDraw.Draw(mask).polygon(diamond((0,0,resized.width-1,resized.height-1),.025),fill=255)
         resized.putalpha(ImageChops.multiply(resized.getchannel('A'),mask))
@@ -146,7 +161,15 @@ def render_portal_card(image,row,width=420):
         # losing corners/markers. It is contained in the recessed terrain bed.
         factor=.94/(art.width/iw+art.height/ih)
         resized=art.resize((max(1,round(art.width*factor)),max(1,round(art.height*factor))),Image.Resampling.LANCZOS)
-    im.alpha_composite(resized,(round(cx-resized.width/2),round((top+bottom-resized.height)/2)))
+    if resized is not None:
+        im.alpha_composite(resized,(round(cx-resized.width/2),round((top+bottom-resized.height)/2)))
+    else:
+        # Keep all catalogue facts visible, but do not show a misleading,
+        # cropped library image. This card also serves the desktop hover.
+        cy=(top+bottom)/2
+        d.text((cx,cy-8*scale),'Sem mapa de referência',font=_fit_font(d,'Sem mapa de referência',max(12,round(width*.043))*scale,iw*.78),fill='#f1d1a3',anchor='mm')
+        d.text((cx,cy+13*scale),'Capture com N',font=_font(max(10,round(width*.032))*scale),fill='#d4baa0',anchor='mm')
+
     d=ImageDraw.Draw(im)
     border=diamond(inner,.034)
     d.line(border+[border[0]],fill='#e5c490',width=max(1,scale))
@@ -224,7 +247,9 @@ def render_portal_card(image,row,width=420):
             d.text((x+spot_icon+5*scale,y+(spot_line-2*scale)/2),label,
                    font=spot_font,fill='#493325',anchor='lm')
             x+=cw+spot_gap
-    return im.resize((width,height),Image.Resampling.LANCZOS)
+    output=im.resize((width,height),Image.Resampling.LANCZOS)
+    if missing:output.info['reference_unavailable']=True
+    return output
 
 def chroma_image(image):
     """Binary color key for Tk on Windows, no gray or magenta edge fringe."""

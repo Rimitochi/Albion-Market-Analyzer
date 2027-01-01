@@ -108,7 +108,13 @@ o jogo. O AMA não garante que ferramentas de terceiros sejam aprovadas.
   catálogo. Grupos de quatro verdes aparecem separadamente (ex.: 2 + 1×4);
   — significa dado desconhecido. Se a imagem não for losangular, ela é
   enquadrada por inteiro dentro da moldura, sem pontos cardeais presumidos.
-  A opção Imagem original mostra a fonte em resolução 1:1, sem a moldura.
+  A opção Ver original abre uma janela separada ajustada à tela, com resolução
+  1:1 opcional; o catálogo permanece com moldura e imagem centralizada.
+  Referências da biblioteca com recorte significativo ou sem contorno confiável
+  são ignoradas (sem excluir metadados nem arquivos) e exibem **Sem mapa de
+  referência**. Prints locais têm prioridade e não são rejeitados por esse
+  filtro. A detecção considera a moldura e o canal de transparência de imagens
+  estreitas, mantendo apenas terreno visível.
   A miniatura é gerada fora do thread da interface, com um único worker,
   prioridade para o portal sob o mouse e cache limitado. Em Revisar prints, selecione um para
   conferir, atribuir nome e salvar; Ctrl/Shift permitem selecionar vários e excluir

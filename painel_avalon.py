@@ -26,6 +26,8 @@ class AvalonPanel:
         self.jobs=queue.Queue()
         self.sequence=0
         self.image=None
+        self.image_is_reference=False
+        self.original_window=None
         self.pending=None
         self.selected=None
         self.last_keys=(False,False)
@@ -160,8 +162,7 @@ class AvalonPanel:
         self.info=MapInfo(right,self.detail_icons,self.map_background)
         self.info.pack(fill='x',anchor='w',pady=(0,4))
         self.info.show()
-        self.actual=tk.BooleanVar(master=w,value=False)
-        self.action_bar=ActionBar(right,self.detail_icons,self.actual,self.draw,(
+        self.action_bar=ActionBar(right,self.detail_icons,self.open_original,(
             ('online','Fonte online',self.open_source),
             ('notes','Notas e tiers',self.notes),
             ('back','Catálogo',self.return_catalog),
@@ -171,8 +172,6 @@ class AvalonPanel:
         preview=ttk.Frame(right);preview.pack(fill='both',expand=True)
         self.canvas=tk.Canvas(preview,bg=self.map_background,highlightthickness=0,borderwidth=0,relief='flat')
         self.canvas.pack(fill='both',expand=True)
-        self.canvas.bind('<ButtonPress-1>',lambda e:self.canvas.scan_mark(e.x,e.y))
-        self.canvas.bind('<B1-Motion>',lambda e:self.canvas.scan_dragto(e.x,e.y,gain=1) if self.actual.get() else None)
         self.canvas.bind('<Configure>',self.schedule_draw)
         self.status=tk.StringVar(master=w,value='N: leitura automática do nome abaixo do minimapa • passe o mouse ou clique no portal • prints ficam apenas no computador.' if win.IS_WINDOWS else 'Catálogo de referência • prints ficam apenas no computador.')
         ttk.Label(shell,textvariable=self.status,wraplength=1080,justify='left').pack(fill='x',pady=(5,0))
@@ -180,6 +179,7 @@ class AvalonPanel:
         self.refresh();self.start_tick()
 
     def hide(self):
+        self.close_original()
         if self.filter_job is not None:self.window.after_cancel(self.filter_job);self.filter_job=None
         if self.review_window is not None and self.review_window.winfo_exists():self.review_window.destroy()
         self.close_portal_preview();self.portal_preview_key=None;self.catalog_render_pending=None
@@ -265,7 +265,7 @@ class AvalonPanel:
             try:cached={p.name for p in (self.archive.root/'referencias').iterdir() if p.suffix=='.webp' and p.is_file()}
             except OSError:cached=set()
             downloaded=sum(av.reference_path(r,self.root).name in cached for r in self.base.values())
-            self.library_status.set(f'Biblioteca offline: {downloaded}/{len(self.base)} imagens de referência.')
+            self.library_status.set(f'Biblioteca offline: {downloaded}/{len(self.base)} arquivos baixados • qualidade verificada ao exibir.')
 
     def choose(self,_event=None):
         items=self.tree.selection()
@@ -274,6 +274,7 @@ class AvalonPanel:
             self.selected=items[0];self.reviewing=False;self.load_selected()
 
     def load_selected(self):
+        self.image_is_reference=False
         if self.selected not in self.records:
             self.image=None;self.title.set('Selecione um mapa');self.detail.set('')
             self.info.show();self.status.set('Nenhum mapa selecionado.');self.draw();return
@@ -291,15 +292,15 @@ class AvalonPanel:
             except Exception as exc:self.status.set(f'Print local indisponível: {exc}')
         if key in self.base:
             if key in self.cache:
-                self.image=self.cache[key];self.draw();self.status.set('Imagem de referência • Avalon Atlas.')
+                self.image=self.cache[key];self.image_is_reference=True;self.status.set('Imagem de referência • Avalon Atlas.');self.draw()
             else:
                 # Offline disk cache must not wait behind an unrelated remote
                 # download. Reading a small local reference is immediate.
                 cached=av.reference_path(row,self.root)
                 if cached.is_file():
                     try:
-                        self.image=av.safe_image(cached);self.draw()
-                        self.status.set('Imagem de referência • biblioteca offline.')
+                        self.image=av.safe_image(cached);self.image_is_reference=True
+                        self.status.set('Imagem de referência • biblioteca offline.');self.draw()
                         return
                     except (OSError,ValueError):pass
                 self.status.set('Carregando imagem de referência…')
@@ -327,12 +328,13 @@ class AvalonPanel:
     def draw(self):
         self.resize_job=None
         self.canvas.delete('all')
+        self.action_bar.widgets[0].configure(state='disabled')
         if self.image is None:
             self.catalog_render_pending=None
             self.canvas.create_text(12,15,text='Imagem do mapa',anchor='nw',fill='#654421')
             self.canvas.config(scrollregion=(0,0,1,1));self.photo=None
             return
-        if self.reviewing or self.actual.get():
+        if self.reviewing:
             # Retain the unadorned, full-resolution image for reviewing or
             # inspecting it; the decorated preview never replaces the original.
             self.catalog_render_pending=None
@@ -345,7 +347,16 @@ class AvalonPanel:
             failed=self.catalog_render_failed
             if cached and cached[0]() is self.image:
                 img=cached[1]
+                if img.info.get('reference_unavailable'):
+                    self.status.set('Sem mapa de referência confiável • a fonte está recortada ou fora do formato. Capture com N.')
+                else:self.action_bar.widgets[0].configure(state='normal')
             elif not row or (failed and failed[0]==cache_key and failed[1]() is self.image):
+                if self.image_is_reference:
+                    self.canvas.create_text(max(1,self.canvas.winfo_width())//2,max(1,self.canvas.winfo_height())//2,
+                                            text='Sem mapa de referência confiável',fill='#654421')
+                    self.canvas.config(scrollregion=(0,0,1,1));self.photo=None
+                    return
+                self.action_bar.widgets[0].configure(state='normal')
                 if self.display_source is not self.image:
                     self.display_source=self.image;self.display_image=vision.preview_image(self.image)
                 img=self.display_image
@@ -366,7 +377,7 @@ class AvalonPanel:
                         self.start_portal_render()
                 return
         viewport=(max(1,self.canvas.winfo_width()),max(1,self.canvas.winfo_height()))
-        size,origin,area=vision.fit_layout(img.size,viewport,self.actual.get())
+        size,origin,area=vision.fit_layout(img.size,viewport,False)
         if size!=img.size:img=img.resize(size,Image.Resampling.LANCZOS)
         self.photo=ImageTk.PhotoImage(img,master=self.window)
         self.canvas.create_image(*origin,anchor='nw',image=self.photo)
@@ -428,7 +439,7 @@ class AvalonPanel:
                     self.cache[key]=result
                     while len(self.cache)>6:self.cache.pop(next(iter(self.cache)))
                     if seq==self.sequence:
-                        self.image=result;self.draw();self.status.set('Imagem de referência • Avalon Atlas • disponível offline.')
+                        self.image=result;self.image_is_reference=True;self.status.set('Imagem de referência • Avalon Atlas • disponível offline.');self.draw()
                         if self.portal_preview_key==key:self.display_portal_preview(key)
                 elif seq==self.sequence:
                     code=error.code if isinstance(error,HTTPError) else None
@@ -455,7 +466,7 @@ class AvalonPanel:
                     while len(self.portal_card_cache)>6:self.portal_card_cache.pop(next(iter(self.portal_card_cache)))
                 valid=(view==self.sequence and key==self.selected and self.image is source and not self.reviewing)
                 if context is None:
-                    if valid and not self.actual.get():
+                    if valid:
                         if result is None:self.catalog_render_failed=(cache_key,weakref.ref(source))
                         self.draw()
                 elif (valid and key==self.portal_preview_key and context==self.portal_context
@@ -648,9 +659,7 @@ class AvalonPanel:
             if request is None:continue
             view,key,source,context,cache_key,row,width=request
             if view!=self.sequence or key!=self.selected or self.image is not source or self.reviewing:continue
-            if context is None:
-                if self.actual.get():continue
-            elif key!=self.portal_preview_key or context!=self.portal_context or not self.portal_context_valid():continue
+            if context is not None and (key!=self.portal_preview_key or context!=self.portal_context or not self.portal_context_valid()):continue
             cached=self.portal_card_cache.get(cache_key)
             if cached and cached[0]() is source:
                 if context is None:self.draw()
@@ -659,8 +668,8 @@ class AvalonPanel:
             self.portal_render_busy=True
             seq=(view,key,source,context,cache_key)
             self.render_active=seq
-            def work(seq=seq,key=key,source=source,row=row,width=width):
-                try:self.jobs.put(('portal_render',seq,key,portal_art.render_portal_card(source,row,width),None))
+            def work(seq=seq,key=key,source=source,row=row,width=width,reference=self.image_is_reference):
+                try:self.jobs.put(('portal_render',seq,key,portal_art.render_portal_card(source,row,width,reference=reference),None))
                 except Exception as exc:self.jobs.put(('portal_render',seq,key,None,str(exc)))
             threading.Thread(target=work,daemon=True).start()
             return
@@ -982,7 +991,7 @@ class AvalonPanel:
     def show_pending(self):
         if self.pending is None:
             self.status.set('Não há captura em revisão.');return
-        self.sequence+=1;self.image=self.pending;self.reviewing=True
+        self.sequence+=1;self.image=self.pending;self.image_is_reference=False;self.reviewing=True
         self.title.set('Revisar captura — '+(self.capture_name or 'nome a confirmar'))
         self.detail.set('Confirme a imagem e o nome. Após salvar, ela passará a integrar seu acervo local.')
         self.info.show(heading=self.title.get(),message=self.detail.get())
@@ -1005,6 +1014,7 @@ class AvalonPanel:
         threading.Thread(target=work,daemon=True).start()
 
     def shutdown(self):
+        self.close_original()
         self.map_cancel.set();self.map_epoch+=1
         self.library_cancel.set()
         self.close_portal_preview();self.catalog_render_pending=None
@@ -1017,6 +1027,50 @@ class AvalonPanel:
                     try:self.window.after_cancel(ident)
                     except tk.TclError:pass
                     setattr(self,attr,None)
+
+    def close_original(self):
+        win=self.original_window
+        self.original_window=None
+        if win is not None and win.winfo_exists():win.destroy()
+
+    def open_original(self):
+        if self.image is None:return
+        self.close_original()
+        source=self.image
+        w=self.original_window=tk.Toplevel(self.window)
+        w.title('AMA • Imagem original — '+self.title.get())
+        w.geometry(f'{min(1000,w.winfo_screenwidth()-100)}x{min(800,w.winfo_screenheight()-120)}')
+        w.protocol('WM_DELETE_WINDOW',self.close_original)
+        native=tk.BooleanVar(w,value=False)
+        frame=ttk.Frame(w,padding=6);frame.pack(fill='both',expand=True)
+        controls=ttk.Frame(frame);controls.pack(fill='x')
+        ttk.Label(controls,text='Imagem original, sem moldura').pack(side='left')
+        canvas=tk.Canvas(frame,bg=self.map_background,highlightthickness=0)
+        horizontal=ttk.Scrollbar(frame,orient='horizontal',command=canvas.xview)
+        vertical=ttk.Scrollbar(frame,orient='vertical',command=canvas.yview)
+        horizontal.pack(side='bottom',fill='x');vertical.pack(side='right',fill='y')
+        canvas.configure(xscrollcommand=horizontal.set,yscrollcommand=vertical.set)
+        canvas.pack(fill='both',expand=True)
+        resize=[None]
+        def draw():
+            resize[0]=None
+            if not w.winfo_exists():return
+            size,origin,area=vision.fit_layout(source.size,(max(1,canvas.winfo_width()),max(1,canvas.winfo_height())),native.get())
+            canvas.photo=ImageTk.PhotoImage(source if size==source.size else source.resize(size,Image.Resampling.LANCZOS),master=w)
+            canvas.delete('all');canvas.create_image(*origin,anchor='nw',image=canvas.photo)
+            canvas.configure(scrollregion=(0,0,*area));canvas.xview_moveto(0);canvas.yview_moveto(0)
+        def schedule(_event=None):
+            if resize[0] is not None:w.after_cancel(resize[0])
+            resize[0]=w.after(90,draw)
+        def cancel_pending(event):
+            if event.widget is w and resize[0] is not None:
+                w.after_cancel(resize[0]);resize[0]=None
+        ttk.Checkbutton(controls,text='Resolução 1:1',variable=native,command=schedule).pack(side='right')
+        canvas.bind('<Configure>',schedule)
+        w.bind('<Destroy>',cancel_pending,add='+')
+        canvas.bind('<ButtonPress-1>',lambda e:canvas.scan_mark(e.x,e.y))
+        canvas.bind('<B1-Motion>',lambda e:canvas.scan_dragto(e.x,e.y,gain=1) if native.get() else None)
+        schedule()
 
     def open_source(self):
         if self.selected in self.base:

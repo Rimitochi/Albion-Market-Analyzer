@@ -73,8 +73,8 @@ class DetailsTests(unittest.TestCase):
         root=tk.Tk()
         try:
             icons=IconBank(root);info=MapInfo(root,icons,'#d8b995');info.pack(fill='x')
-            original=tk.BooleanVar(root,value=False);action=Mock()
-            bar=ActionBar(root,icons,original,action,(
+            action=Mock()
+            bar=ActionBar(root,icons,action,(
                 ('online','Fonte online',action),('notes','Notas e tiers',action),
                 ('back','Catálogo',action),('trash','Descartar print',action)))
             bar.pack(fill='x')

@@ -286,14 +286,14 @@ class MapInfo(tk.Canvas):
 
 class ActionBar(ttk.Frame):
     """Real keyboard-accessible buttons, reflowing when the panel is narrow."""
-    def __init__(self,parent,icons,actual,on_original,actions):
+    def __init__(self,parent,icons,on_original,actions):
         super().__init__(parent)
         self.widgets=[];self.layout=();self.job=None
         style=ttk.Style(self)
         style.configure('Avalon.Action.TButton',padding=(6,4),background='#e5c59a',foreground=INK,bordercolor='#9a784f')
         style.configure('Avalon.Delete.TButton',padding=(6,4),background='#dfb8a3',foreground='#703a2d',bordercolor='#9c6953')
         style.map('Avalon.Delete.TButton',background=[('active','#f1cab4'),('pressed','#c48e77')])
-        self.widgets.append(ttk.Checkbutton(self,text='Imagem original',image=icons.get('original',17),compound='left',variable=actual,command=on_original))
+        self.widgets.append(ttk.Button(self,text='Ver original',image=icons.get('original',17),compound='left',command=on_original,style='Avalon.Action.TButton'))
         for icon,title,command in actions:
             self.widgets.append(ttk.Button(self,text=title,image=icons.get(icon,18),compound='left',command=command,
                                style='Avalon.Delete.TButton' if icon=='trash' else 'Avalon.Action.TButton'))

@@ -8,6 +8,7 @@ from PIL import Image, ImageDraw
 import avalon as av
 import avalon_vision as vision
 import avalon_preview as art
+import avalon_fit as fit
 from avalon_auto import HoverGate
 
 class PortalPreviewTests(unittest.TestCase):
@@ -162,6 +163,53 @@ class PortalPreviewTests(unittest.TestCase):
         card=art.render_portal_card(img,self.row,420)
         self.assertEqual(card.getpixel((3,90))[3],0)
 
+    def test_zoomed_reference_rejected_but_local_not_discarded(self):
+        # Same composition as heavily zoomed portrait Atlas screenshots.
+        source=Image.new('RGB',(1400,1100),(21,23,28));d=ImageDraw.Draw(source)
+        d.polygon([(700,100),(1360,550),(700,1000),(40,550)],fill=(205,164,114))
+        d.polygon([(700,160),(1265,550),(700,940),(135,550)],fill=(55,43,61))
+        d.rectangle((390,520,430,555),fill=(255,0,255))
+        d.rectangle((970,570,1010,600),fill=(0,255,255))
+        # Gold horizontal HUD overlaps the top tip in some references.
+        d.rectangle((0,0,1399,125),fill=(220,176,114))
+        complete=source.crop((90,0,1300,1100))
+        self.assertFalse(art.render_portal_card(complete,self.row,420,reference=True).info.get('reference_unavailable',False))
+        cropped=source.crop((350,0,1050,1100))
+        before=cropped.tobytes();geometry=fit.inner_geometry(cropped)
+        self.assertIsNotNone(geometry)
+        self.assertLess(geometry[0][0],0)
+        self.assertGreater(geometry[0][2],cropped.width)
+        self.assertFalse(fit.complete_reference(cropped,geometry))
+        card=art.render_portal_card(cropped,self.row,420,reference=True)
+        self.assertTrue(card.info.get('reference_unavailable'))
+        self.assertFalse(any(r>210 and b>210 and g<40 and a>200 for r,g,b,a in card.getdata()))
+        local=art.render_portal_card(cropped,self.row,420,reference=False)
+        self.assertFalse(local.info.get('reference_unavailable',False))
+        self.assertGreater(sum(1 for r,g,b,a in local.getdata() if r>210 and b>210 and g<40 and a>200),15)
+        self.assertGreater(sum(1 for r,g,b,a in local.getdata() if g>210 and b>210 and r<40 and a>200),15)
+        self.assertEqual(cropped.tobytes(),before)
+
+    def test_transparent_slice_recognised_and_not_used_as_reference(self):
+        source=Image.new('RGBA',(1000,1000));d=ImageDraw.Draw(source)
+        d.polygon([(500,0),(999,500),(500,999),(0,500)],fill=(56,44,63,255))
+        d.rectangle((330,460,360,490),fill=(255,0,255,255))
+        d.rectangle((630,520,660,550),fill=(0,255,255,255))
+        original=source.crop((250,0,750,1000))
+        self.assertTrue(fit.alpha_geometry(source))
+        self.assertFalse(art.render_portal_card(source,self.row,320,reference=True).info.get('reference_unavailable',False))
+        geo=fit.alpha_geometry(original)
+        self.assertIsNotNone(geo);self.assertLess(geo[0][0],-150)
+        self.assertFalse(fit.complete_reference(original,geo))
+        self.assertTrue(art.render_portal_card(original,self.row,320,reference=True).info['reference_unavailable'])
+        local=art.render_portal_card(original,self.row,320)
+        self.assertGreater(sum(1 for r,g,b,a in local.getdata() if r>210 and b>210 and g<40 and a>200),10)
+        self.assertGreater(sum(1 for r,g,b,a in local.getdata() if g>210 and b>210 and r<40 and a>200),10)
+
+    def test_unverified_rectangular_reference_has_no_map(self):
+        source=Image.new('RGB',(460,800),(55,43,61))
+        self.assertTrue(art.render_portal_card(source,self.row,320,reference=True).info['reference_unavailable'])
+        self.assertFalse(art.render_portal_card(source,self.row,320).info.get('reference_unavailable',False))
+
     def test_one_footer_and_open_top_corners(self):
         source=self.frame()
         for width in (224,420,640):
@@ -200,13 +248,32 @@ class PortalPreviewTests(unittest.TestCase):
                 panel.draw()
                 self.assertIs(panel.portal_card_cache[cache_key][1],cached[1])
                 self.assertFalse(panel.portal_render_busy)
-                panel.actual.set(True);panel.draw()
-                self.assertEqual((panel.photo.width(),panel.photo.height()),source.size)
+                panel.open_original();root.update()
+                self.assertIsNotNone(panel.original_window)
                 self.assertIs(panel.image,source)
-                # Returning to the card reuses its cache.
-                panel.actual.set(False);panel.draw()
+                self.assertIs(panel.portal_card_cache[cache_key][1],cached[1])
+                panel.close_original();panel.draw()
                 self.assertFalse(panel.portal_render_busy)
                 self.assertIs(panel.portal_card_cache[cache_key][1],cached[1])
+                # A rejected online reference does not disable a later local print.
+                bad=Image.new('RGB',(400,800),(57,43,60));panel.sequence+=1
+                panel.image=bad;panel.image_is_reference=True;panel.draw()
+                deadline=time.monotonic()+8
+                while time.monotonic()<deadline:
+                    root.update();panel._tick()
+                    if panel.portal_card_cache.get(cache_key,(lambda:None,None))[0]() is bad:break
+                    time.sleep(.02)
+                self.assertTrue(panel.portal_card_cache[cache_key][1].info['reference_unavailable'])
+                self.assertIn('Sem mapa de referência',panel.status.get())
+                self.assertEqual(str(panel.action_bar.widgets[0]['state']),'disabled')
+                panel.sequence+=1;panel.image=source;panel.image_is_reference=False;panel.draw()
+                deadline=time.monotonic()+8
+                while time.monotonic()<deadline:
+                    root.update();panel._tick()
+                    if panel.portal_card_cache[cache_key][0]() is source:break
+                    time.sleep(.02)
+                self.assertFalse(panel.portal_card_cache[cache_key][1].info.get('reference_unavailable',False))
+                self.assertEqual(str(panel.action_bar.widgets[0]['state']),'normal')
             finally:panel.shutdown();root.destroy()
 
     @unittest.skipUnless(sys.platform=='win32','Janela transparente Windows')
