@@ -623,7 +623,7 @@ class AvalonPanel:
 
     @staticmethod
     def card_key(key,row,width):
-        return (key,width,row.get('tier'),row['name'],portal_art.chest_counts(row))
+        return (key,width,row.get('tier'),row['name'],portal_art.chest_counts(row),portal_art.spot_chips(row))
 
     def display_portal_preview(self,key):
         if (self.portal_preview_key!=key or self.selected!=key or self.reviewing or self.image is None

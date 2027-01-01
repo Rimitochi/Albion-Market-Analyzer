@@ -1,5 +1,4 @@
 """Compact Avalon catalogue information. All glyphs are original AMA art."""
-from collections import Counter
 from dataclasses import dataclass
 from functools import lru_cache
 import tkinter as tk
@@ -33,15 +32,11 @@ def _count(data,key):
 def detail_sections(row):
     """Known empty and unknown are distinct; quantities are spot counts."""
     groups=[]
-    spots=row.get('spots') or {}
-    for key,label in (('big','Grandes'),('small','Pequenos')):
-        values=spots.get(key)
-        if not isinstance(values,list):entries=(Entry('unknown','Desconhecido',True),)
-        elif not values:entries=(Entry('empty','Nenhum',True),)
-        else:
-            counts=Counter(v for v in values if isinstance(v,str))
-            entries=tuple(Entry(k,f'{counts[k]} {label}') for k,label in av.RESOURCES.items() if counts[k])
-            if not entries:entries=(Entry('unknown','Desconhecido',True),)
+    for size,counts in av.spot_counts(row):
+        label='Grandes' if size=='G' else 'Pequenos'
+        if counts is None:entries=(Entry('unknown','Desconhecido',True),)
+        elif not counts:entries=(Entry('empty','Nenhum',True),)
+        else:entries=tuple(Entry(kind,f'{n} {av.RESOURCES[kind]}') for kind,n in counts)
         groups.append(Section(label,entries))
     for field,label,spec in (
         ('chests','Baús',(('blue','Azul'),('green','Verde'),('four','Grupo ×4'),('yellow','Dourado'))),

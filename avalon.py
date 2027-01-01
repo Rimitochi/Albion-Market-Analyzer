@@ -213,6 +213,20 @@ class Archive:
         self.local=updated
         return key
 
+def spot_counts(row):
+    """Ordered, size-specific spot counts; None means unknown, () known empty."""
+    spots=row.get('spots')
+    if not isinstance(spots,dict):spots={}
+    groups=[]
+    for key,size in (('big','G'),('small','P')):
+        values=spots.get(key)
+        if not isinstance(values,list) or any(not isinstance(v,str) or v not in RESOURCES for v in values):
+            groups.append((size,None))
+        else:
+            counts=Counter(values)
+            groups.append((size,tuple((kind,counts[kind]) for kind in RESOURCES if counts[kind])))
+    return tuple(groups)
+
 def spot_summary(row,size):
     if 'spots' not in row or size not in row['spots']:
         return 'Desconhecidos'

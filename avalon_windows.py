@@ -340,8 +340,8 @@ def preview_position(game_hwnd):
     if not u.GetWindowRect(game_hwnd,c.byref(rect)):return None
     h=rect.bottom-rect.top;w=rect.right-rect.left
     top=min(120,max(12,h//8))
-    # The card now includes name and chest legends. Keep it on-screen.
-    width=max(224,min(420,w//4,int(max(224,h-top-20)/1.08)))
+    # Allow vertical room for the resource spot chips as well as name/chests.
+    width=max(224,min(420,w//4,int(max(224,h-top-20)/1.25)))
     return rect.left+12,rect.top+top,width
 
 def prepare_preview(widget_hwnd):

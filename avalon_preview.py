@@ -4,6 +4,8 @@ import os
 from functools import lru_cache
 from PIL import Image, ImageDraw, ImageFont, ImageChops, ImageOps
 import avalon_vision as vision
+import avalon as av
+from avalon_details import glyph
 
 TRANSPARENT_KEY='#010203'
 COLORS={'blue':('#76d7f5','#21618e'),'green':('#a4d96a','#416725'),'yellow':('#ffdc83','#9e651b')}
@@ -18,6 +20,18 @@ def chest_counts(row):
     four=count('four')
     if four not in ('0','—'):greens+=f' + {four}×4'
     return (('blue','Azuis',count('blue')),('green','Verdes',greens),('yellow','Dourados',count('yellow')))
+
+def spot_chips(row):
+    """Compact lookup legend, grouped by resource AND size, in fixed order.
+    G = grande; P = pequeno. Show multipliers only when more than one spot.
+    """
+    result=[]
+    for size,counts in av.spot_counts(row):
+        if counts is None:
+            result.append(('unknown',size+' —'))
+        else:
+            result.extend((kind,size+(f'×{n}' if n>1 else '')) for kind,n in counts)
+    return tuple(result) or (('empty','Nenhum spot'),)
 
 def diamond(box,cut=.045):
     l,t,r,b=box;cx=(l+r)/2;cy=(t+b)/2
@@ -74,6 +88,24 @@ def _fit_font(draw,text,sz,max_width,bold=True,serif=False):
         if draw.textlength(text,font=font)<=max_width:return font
     return _font(8,bold,serif)
 
+def _spot_layout(row,width,scale=2):
+    """Measure text and pack into compact rows; no spot is clipped or lost."""
+    W=width*scale;panel_l=round(W*.055)
+    avail=W-2*panel_l-14*scale
+    icon_size=max(15,min(26,round(width*.047)))*scale
+    font=_font(max(11,round(width*.033))*scale,True)
+    gap=4*scale;rows=[];current=[];used=0
+    for kind,label in spot_chips(row):
+        chip_w=icon_size+round(font.getlength(label))+10*scale
+        if current and used+gap+chip_w>avail:
+            rows.append(tuple(current));current=[];used=0
+        if current:used+=gap
+        current.append((kind,label,chip_w));used+=chip_w
+    if current:rows.append(tuple(current))
+    line_h=max(icon_size+5*scale,round(width*.057)*scale)
+    # Padding above/below plus one compact row per group that fits.
+    return rows,font,icon_size,gap,line_h,round((len(rows)*line_h+8*scale)/scale)
+
 def render_portal_card(image,row,width=420):
     """Original cartographer's compass frame: wide amber rim, clear terrain
     and a single compact identification strip below. Shared by both previews.
@@ -85,7 +117,8 @@ def render_portal_card(image,row,width=420):
     map_h=round(width*max(.54,min(.80,ratio if shaped else .68)))
     margin=max(6,round(width*.022))
     # A single strip under the map replaces the former top/bottom panels.
-    foot=max(49,round(width*.14));height=map_h+foot+margin+3;H=height*scale
+    spot_rows,spot_font,spot_icon,spot_gap,spot_line,spot_extra=_spot_layout(row,width,scale)
+    foot=max(49,round(width*.14));height=map_h+foot+spot_extra+margin+3;H=height*scale
     im=Image.new('RGBA',(W,H),(0,0,0,0));d=ImageDraw.Draw(im)
     cx=W/2;top=margin*scale;bottom=(map_h-2)*scale
     outer=(margin*scale,top,W-margin*scale,bottom)
@@ -141,7 +174,8 @@ def render_portal_card(image,row,width=420):
            (panel_r-ch,y1),(panel_l+ch,y1),(panel_l,y1-ch),(panel_l,y0+ch)]
     d.polygon(panel,fill='#32271f',outline='#bd955f',width=2*scale)
     d.line((panel_l+ch,y0+3*scale,panel_r-ch,y0+3*scale),fill='#f2cf94',width=scale)
-    info_h=y1-y0;line_y=y0+info_h*.31
+    base_y1=y1-spot_extra*scale
+    info_h=base_y1-y0;line_y=y0+info_h*.31
     tier=row.get('tier') or '—'
     tier=tier if tier in ('T4','T5','T6','T7','T8') else '—'
     badge_w=max(34,round(width*.102))*scale
@@ -176,6 +210,20 @@ def render_portal_card(image,row,width=420):
         d.rectangle((x+icon_size*.42,y+icon_size*.30,x+icon_size*.59,y+icon_size*.58),
                     fill='#f2d6a5',outline='#68492c',width=scale)
         d.text((x+icon_size+4*scale,line_y),value,font=font,fill=color,anchor='lm')
+    # A thin divider keeps the chest counts separate from resource spots.
+    # Warm parchment chips make the original resource icons legible against
+    # the darker nameplate. G/P represent size, not the tier of the resource.
+    d.line((panel_l+7*scale,base_y1,panel_r-7*scale,base_y1),fill='#866441',width=scale)
+    for index,items in enumerate(spot_rows):
+        total=sum(cw for _,_,cw in items)+spot_gap*(len(items)-1)
+        x=round((W-total)/2);y=base_y1+4*scale+index*spot_line
+        for kind,label,cw in items:
+            d.rounded_rectangle((x,y,x+cw-1,y+spot_line-2*scale),radius=3*scale,
+                                fill='#e9cda2',outline='#a87e49',width=scale)
+            im.alpha_composite(glyph(kind,spot_icon),(x+3*scale,y+(spot_line-2*scale-spot_icon)//2))
+            d.text((x+spot_icon+5*scale,y+(spot_line-2*scale)/2),label,
+                   font=spot_font,fill='#493325',anchor='lm')
+            x+=cw+spot_gap
     return im.resize((width,height),Image.Resampling.LANCZOS)
 
 def chroma_image(image):

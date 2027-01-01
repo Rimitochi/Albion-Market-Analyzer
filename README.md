@@ -101,7 +101,9 @@ o jogo. O AMA não garante que ferramentas de terceiros sejam aprovadas.
   da moldura identificada, sem alterar arquivos originais. A prévia flutuante
   e a prévia do catálogo usam a mesma moldura losangular original em dourado
   âmbar, com pontos cardeais e uma faixa compacta embaixo (nome, tier e ícones
-  de baús azuis, verdes e dourados do catálogo). O exterior é transparente:
+  de baús azuis, verdes e dourados do catálogo, mais ícones dos recursos
+  com **P** para spots pequenos e **G** para grandes; multiplicadores
+  aparecem quando há mais de um com o mesmo recurso/tamanho). O exterior é transparente:
   mostra o jogo no Windows ao passar o mouse, ou o fundo do programa no
   catálogo. Grupos de quatro verdes aparecem separadamente (ex.: 2 + 1×4);
   — significa dado desconhecido. Se a imagem não for losangular, ela é

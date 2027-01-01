@@ -89,6 +89,39 @@ class PortalPreviewTests(unittest.TestCase):
         self.assertEqual([c[2] for c in art.chest_counts({})],['—','—','—'])
         self.assertEqual([c[2] for c in art.chest_counts({'chests':{'blue':0,'green':2,'four':1,'yellow':3}})],['0','2 + 1×4','3'])
 
+    def test_spot_legend_keeps_resource_size_and_quantity_separate(self):
+        self.assertEqual(art.spot_chips(self.catalog['soritosavamsum']),(('wood','G'),('hide','P')))
+        self.assertEqual(art.spot_chips(self.catalog['fieitesunavtum']),(('fiber','G'),('ore','P×2')))
+        self.assertEqual(art.spot_chips(self.row),(('fiber','G'),('wood','P'),('fiber','P')))
+        self.assertEqual(art.spot_chips({'spots':{'big':[],'small':[]}}),(('empty','Nenhum spot'),))
+        self.assertEqual(art.spot_chips({}),(('unknown','G —'),('unknown','P —')))
+        self.assertEqual(art.spot_chips({'spots':{'big':['hide'],'small':['hide','hide']}}),
+                         (('hide','G'),('hide','P×2')))
+
+    def test_spot_counts_match_all_catalogue_maps(self):
+        from collections import Counter
+        for row in self.catalog.values():
+            for size,counts in av.spot_counts(row):
+                self.assertEqual(dict(counts),dict(Counter(row['spots']['big' if size=='G' else 'small'])),row['name'])
+
+    def test_spot_legend_wraps_and_preserves_every_chip(self):
+        row={'name':'Teste','tier':'T6','spots':{'big':list(av.RESOURCES)*3,'small':list(av.RESOURCES)*2}}
+        for width in (224,320,420,640):
+            rows,font,icon,gap,line,extra=art._spot_layout(row,width)
+            self.assertEqual(tuple((kind,label) for group in rows for kind,label,_ in group),art.spot_chips(row))
+            avail=width*2-2*round(width*2*.055)-14*2
+            for group in rows:
+                self.assertLessEqual(sum(w for _,_,w in group)+gap*(len(group)-1),avail)
+            original=self.frame()
+            output=art.render_portal_card(original,row,width)
+            self.assertEqual(output.width,width)
+            self.assertEqual(output.getpixel((0,output.height-3))[3],0)
+
+    def test_spot_cache_key_changes_when_spots_change(self):
+        from painel_avalon import AvalonPanel
+        row=dict(self.row);updated=dict(row,spots={'big':['hide'],'small':['ore']})
+        self.assertNotEqual(AvalonPanel.card_key('test',row,420),AvalonPanel.card_key('test',updated,420))
+
     def frame(self):
         im=Image.new('RGB',(960,540),(22,31,40))
         d=ImageDraw.Draw(im)
