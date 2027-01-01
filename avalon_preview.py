@@ -75,89 +75,107 @@ def _fit_font(draw,text,sz,max_width,bold=True,serif=False):
     return _font(8,bold,serif)
 
 def render_portal_card(image,row,width=420):
-    """A new brass/ink cartographic frame, independent of any game UI asset.
-    The map keeps orientation; transparency surrounds the silhouette.
+    """Original cartographer's compass frame: wide amber rim, clear terrain
+    and a single compact identification strip below. Shared by both previews.
+    Only the supplied map is used; no game HUD, icons or artwork are added.
     """
-    width=max(224,min(520,int(width)));scale=2;W=width*scale
+    width=max(224,min(720,int(width)));scale=2;W=width*scale
     art,shaped=map_art(image)
-    # Keep the original terrain aspect ratio for recognized diamonds.
     ratio=art.height/art.width
-    map_h=round(width*max(.52,min(.79,ratio if shaped else .68)))
-    head=max(38,round(width*.116));foot=max(47,round(width*.145))
-    height=head+map_h+foot-4;H=height*scale
+    map_h=round(width*max(.54,min(.80,ratio if shaped else .68)))
+    margin=max(6,round(width*.022))
+    # A single strip under the map replaces the former top/bottom panels.
+    foot=max(49,round(width*.14));height=map_h+foot+margin+3;H=height*scale
     im=Image.new('RGBA',(W,H),(0,0,0,0));d=ImageDraw.Draw(im)
-    cx=W/2;top=(head-3)*scale;bottom=(head+map_h-3)*scale
-    outer=(2*scale,top,W-2*scale,bottom)
-    inset=max(6,round(width*.021))*scale
-    inner=(outer[0]+inset,outer[1]+inset*.72,outer[2]-inset,outer[3]-inset*.72)
-    # Dark contour, bevel, antique brass line, recessed map bed.
-    d.polygon(diamond(outer),fill='#211b1a')
-    d.polygon(diamond((outer[0]+2,outer[1]+2,outer[2]-2,outer[3]-2)),fill='#b98b4f')
-    d.polygon(diamond((outer[0]+5,outer[1]+4,outer[2]-5,outer[3]-4)),fill='#4b3628')
-    d.polygon(diamond((inner[0]-2,inner[1]-2,inner[2]+2,inner[3]+2)),fill='#e2bd75')
-    d.polygon(diamond(inner),fill='#302a3b')
-    iw,ih=round(inner[2]-inner[0]),round(inner[3]-inner[1])
+    cx=W/2;top=margin*scale;bottom=(map_h-2)*scale
+    outer=(margin*scale,top,W-margin*scale,bottom)
+    rim=max(12,round(width*.050))*scale
+    def inset(box,x,y):
+        return (box[0]+x,box[1]+y,box[2]-x,box[3]-y)
+    inner=inset(outer,rim,rim*.78)
+    # Broad amber bevel, drawn with nested chamfered compass shapes.
+    # The muted brown and gold contour is custom AMA artwork, not the game frame.
+    d.polygon(diamond(outer,.034),fill='#3c2921')
+    bevel=inset(outer,1.8*scale,1.8*scale)
+    d.polygon(diamond(bevel,.034),fill='#d0a066')
+    d.polygon(diamond(inset(outer,4*scale,3*scale),.034),fill='#e3bc80')
+    d.polygon(diamond(inset(outer,rim*.55,rim*.45),.034),fill='#ad7842')
+    d.polygon(diamond(inset(inner,-2*scale,-2*scale),.034),fill='#76502e')
+    d.polygon(diamond(inner,.034),fill='#302a3b')
+    iw,ih=max(1,round(inner[2]-inner[0])),max(1,round(inner[3]-inner[1]))
     if shaped:
-        # Contain without distortion. A slight difference in crop ratio gets
-        # filled with the dark terrain bed, never gray or screen pixels.
         resized=ImageOps.contain(art,(iw,ih),Image.Resampling.LANCZOS)
         mask=Image.new('L',resized.size)
-        ImageDraw.Draw(mask).polygon(diamond((0,0,resized.width-1,resized.height-1),.035),fill=255)
+        ImageDraw.Draw(mask).polygon(diamond((0,0,resized.width-1,resized.height-1),.025),fill=255)
         resized.putalpha(ImageChops.multiply(resized.getchannel('A'),mask))
     else:
+        # A rectangular reference is never cut into a diamond at the cost of
+        # losing corners/markers. It is contained in the recessed terrain bed.
         factor=.94/(art.width/iw+art.height/ih)
         resized=art.resize((max(1,round(art.width*factor)),max(1,round(art.height*factor))),Image.Resampling.LANCZOS)
     im.alpha_composite(resized,(round(cx-resized.width/2),round((top+bottom-resized.height)/2)))
-    # Thin metal tracing and original corner rivets.
     d=ImageDraw.Draw(im)
-    d.line(diamond(inner)+[diamond(inner)[0]],fill='#d4a45d',width=2)
-    for x,y in ((outer[0]+inset*.30,(top+bottom)/2),(outer[2]-inset*.30,(top+bottom)/2)):
-        r=3*scale
-        d.polygon([(x,y-r),(x+r,y),(x,y+r),(x-r,y)],fill='#f1d4a0',outline='#59402b')
+    border=diamond(inner,.034)
+    d.line(border+[border[0]],fill='#e5c490',width=max(1,scale))
+    # Faceted direction tips and small engraved compass initials. No copied
+    # controls or game symbols. Lettered tips are for the diamond orientation;
+    # an unshaped reference has neutral marks instead.
+    cy=(top+bottom)/2
+    tips=[(cx,top+rim*.33,'N'),(outer[2]-rim*.29,cy,'E'),
+          (cx,bottom-rim*.29,'S'),(outer[0]+rim*.29,cy,'W')]
+    radius=max(7,round(width*.026))*scale
+    for x,y,letter in tips:
+        # A distinctive dark enamel lozenge visually joins the compass rim.
+        d.polygon([(x,y-radius),(x+radius,y),(x,y+radius),(x-radius,y)],
+                  fill='#543a2c',outline='#f0cf93',width=max(1,scale))
+        if shaped:
+            d.text((x,y),letter,font=_font(max(10,round(width*.036))*scale,True,True),
+                   fill='#fff0ce',anchor='mm',stroke_width=0)
+        else:
+            d.ellipse((x-scale,y-scale,x+scale,y+scale),fill='#f4d395')
 
-    def plaque(y0,y1,x0,x1):
-        c=7*scale
-        points=[(x0+c,y0),(x1-c,y0),(x1,y0+c),(x1,y1-c),
-                (x1-c,y1),(x0+c,y1),(x0,y1-c),(x0,y0+c)]
-        d.polygon(points,fill='#211c21',outline='#d3a76b',width=2*scale)
-        d.line((x0+c,y0+3*scale,x1-c,y0+3*scale),fill='#594332',width=scale)
-
-    # Header: an ink panel with a separate tier cartouche, not a game banner.
-    l=10*scale;r=W-10*scale
-    plaque(0,(head-1)*scale,l,r)
+    # Compact, connected leather-and-brass nameplate beneath the south tip.
+    y0=bottom+3*scale;y1=H-2*scale
+    panel_l=round(W*.055);panel_r=W-panel_l;ch=7*scale
+    panel=[(panel_l+ch,y0),(panel_r-ch,y0),(panel_r,y0+ch),(panel_r,y1-ch),
+           (panel_r-ch,y1),(panel_l+ch,y1),(panel_l,y1-ch),(panel_l,y0+ch)]
+    d.polygon(panel,fill='#32271f',outline='#bd955f',width=2*scale)
+    d.line((panel_l+ch,y0+3*scale,panel_r-ch,y0+3*scale),fill='#f2cf94',width=scale)
+    info_h=y1-y0;line_y=y0+info_h*.31
     tier=row.get('tier') or '—'
     tier=tier if tier in ('T4','T5','T6','T7','T8') else '—'
-    badge_w=max(38,round(width*.127))*scale
-    badge_l=l+7*scale;badge_r=badge_l+badge_w
-    d.rounded_rectangle((badge_l,7*scale,badge_r,(head-8)*scale),radius=4*scale,
-                        fill='#6b442b',outline='#dcb679',width=scale)
-    d.text(((badge_l+badge_r)/2,(head-1)*scale/2),tier,anchor='mm',font=_font(15*scale,True),fill='#ffe5ac')
+    badge_w=max(34,round(width*.102))*scale
+    badge_l=panel_l+7*scale;badge_r=badge_l+badge_w
+    badge_h=max(16,round(width*.047))*scale
+    d.rounded_rectangle((badge_l,line_y-badge_h/2,badge_r,line_y+badge_h/2),
+                        radius=3*scale,fill='#ad7d45',outline='#e5c590',width=scale)
+    d.text(((badge_l+badge_r)/2,line_y),tier,anchor='mm',
+           font=_font(max(12,round(width*.036))*scale,True),fill='#fff4d7')
     name=str(row.get('name') or 'Mapa sem nome')
-    name_l=badge_r+8*scale;name_r=r-8*scale
-    d.text(((name_l+name_r)/2,(head-1)*scale/2),name,anchor='mm',
-           font=_fit_font(d,name,min(19,round(width*.049))*scale,name_r-name_l,True,True),fill='#f6dfb8')
-
-    # Footer: three independent colored chest glyphs; unknown is not zero.
-    y0=bottom-2*scale;y1=H-1
-    plaque(y0,y1,l,r)
-    unit=(r-l)/3
+    name_l=badge_r+6*scale;name_r=panel_r-8*scale
+    d.text(((name_l+name_r)/2,line_y),name,anchor='mm',
+           font=_fit_font(d,name,max(15,round(width*.043))*scale,name_r-name_l,True,True),fill='#ffe5bd')
+    # Three emblem/count pairs, all on one line, no space-consuming captions.
+    # The main catalogue still shows textual labels and full metadata.
+    line_y=y0+info_h*.74
+    unit=(panel_r-panel_l-14*scale)/3
     for i,(kind,label,value) in enumerate(chest_counts(row)):
-        x0=l+i*unit
-        if i:d.line((x0,y0+9*scale,x0,y1-9*scale),fill='#654b35',width=scale)
+        x0=panel_l+7*scale+i*unit
         color,dark=COLORS[kind]
-        icon_size=20*scale
-        x=x0+7*scale;y=y0+9*scale
-        # Original chest silhouette with an enamel inset and metal latch.
-        d.rounded_rectangle((x,y+icon_size*.34,x+icon_size,y+icon_size*.88),radius=2*scale,
-                            fill=dark,outline='#d9b782',width=scale)
+        icon_size=max(15,round(width*.049))*scale
+        available=unit-icon_size-9*scale
+        font=_fit_font(d,value,max(12,round(width*.035))*scale,available)
+        tw=d.textlength(value,font=font)
+        x=x0+(unit-icon_size-4*scale-tw)/2;y=line_y-icon_size*.46
+        # Original enamel chest glyphs, independent of the game assets.
+        d.rounded_rectangle((x,y+icon_size*.34,x+icon_size,y+icon_size*.88),
+                            radius=2*scale,fill=dark,outline='#d9b782',width=scale)
         d.polygon([(x,y+icon_size*.35),(x+icon_size*.18,y+icon_size*.07),
                    (x+icon_size*.82,y+icon_size*.07),(x+icon_size,y+icon_size*.35)],
                   fill=color,outline='#e2c38f',width=scale)
         d.rectangle((x+icon_size*.42,y+icon_size*.30,x+icon_size*.59,y+icon_size*.58),
                     fill='#f2d6a5',outline='#68492c',width=scale)
-        tx=x+icon_size+4*scale;avail=x0+unit-tx-4*scale
-        d.text((tx,y0+7*scale),value,font=_fit_font(d,value,15*scale,avail),fill=color,anchor='lt')
-        d.text((tx,y0+25*scale),label,font=_fit_font(d,label,10*scale,avail,False),fill='#e5d4bd',anchor='lt')
+        d.text((x+icon_size+4*scale,line_y),value,font=font,fill=color,anchor='lm')
     return im.resize((width,height),Image.Resampling.LANCZOS)
 
 def chroma_image(image):

@@ -98,13 +98,17 @@ o jogo. O AMA não garante que ferramentas de terceiros sejam aprovadas.
   é incerta ou falha, o recorte fica salvo localmente em **Revisar prints**, sem duplicar capturas equivalentes
   para evitar associar uma imagem ao mapa errado. A prévia centraliza as
   imagens no fundo do programa, corta faixas cinzas e deixa transparente o exterior
-  da moldura identificada, sem alterar arquivos originais. A prévia flutuante tem
-  moldura losangular original em bronze, exterior transparente no Windows,
-  nome, tier e contagem de baús azuis, verdes e dourados do catálogo. Grupos
-  de quatro verdes aparecem separadamente (ex.: 2 + 1×4); — significa dado
-  desconhecido. Se a imagem não for losangular, ela é enquadrada por inteiro
-  dentro da moldura para não cortar pontos do mapa. A miniatura é gerada
-  fora do thread da interface, com cache limitado. Em Revisar prints, selecione um para
+  da moldura identificada, sem alterar arquivos originais. A prévia flutuante
+  e a prévia do catálogo usam a mesma moldura losangular original em dourado
+  âmbar, com pontos cardeais e uma faixa compacta embaixo (nome, tier e ícones
+  de baús azuis, verdes e dourados do catálogo). O exterior é transparente:
+  mostra o jogo no Windows ao passar o mouse, ou o fundo do programa no
+  catálogo. Grupos de quatro verdes aparecem separadamente (ex.: 2 + 1×4);
+  — significa dado desconhecido. Se a imagem não for losangular, ela é
+  enquadrada por inteiro dentro da moldura, sem pontos cardeais presumidos.
+  A opção Imagem original mostra a fonte em resolução 1:1, sem a moldura.
+  A miniatura é gerada fora do thread da interface, com um único worker,
+  prioridade para o portal sob o mouse e cache limitado. Em Revisar prints, selecione um para
   conferir, atribuir nome e salvar; Ctrl/Shift permitem selecionar vários e excluir
   somente os pendentes, com confirmação.
 - As opções de captura de tela são desligadas ao fechar a janela Avalon.

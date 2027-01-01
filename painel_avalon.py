@@ -57,6 +57,9 @@ class AvalonPanel:
         self.portal_context=None
         self.portal_render_busy=False
         self.portal_render_pending=None
+        self.catalog_render_pending=None
+        self.render_active=None
+        self.catalog_render_failed=None
         self.portal_card_cache={}
         self.image_retry_sequence=None
         self.button=ttk.Button(side,text='Mapas • Avalon',style='Nav.TButton',command=self.open)
@@ -73,6 +76,7 @@ class AvalonPanel:
             if was_hidden:
                 self.capture_enabled.set(self.automation_preferences[0]);self.hover_enabled.set(self.automation_preferences[1]);self.auto_save.set(self.automation_preferences[2])
             self.refresh()
+            self.draw()
             self.start_tick()
             return
         try:
@@ -154,7 +158,7 @@ class AvalonPanel:
         ttk.Label(right,textvariable=self.detail,wraplength=720,justify='left').pack(fill='x',anchor='w',pady=(4,3))
         bar=ttk.Frame(right);bar.pack(fill='x',pady=3)
         self.actual=tk.BooleanVar(master=w,value=False)
-        ttk.Checkbutton(bar,text='Resolução original',variable=self.actual,command=self.draw).pack(side='left')
+        ttk.Checkbutton(bar,text='Imagem original',variable=self.actual,command=self.draw).pack(side='left')
         ttk.Button(bar,text='Ver imagem/fonte online',command=self.open_source).pack(side='left',padx=4)
         ttk.Button(bar,text='Anotações e tiers',command=self.notes).pack(side='left')
         ttk.Button(bar,text='Voltar ao catálogo',command=self.return_catalog).pack(side='left',padx=4)
@@ -174,7 +178,7 @@ class AvalonPanel:
     def hide(self):
         if self.filter_job is not None:self.window.after_cancel(self.filter_job);self.filter_job=None
         if self.review_window is not None and self.review_window.winfo_exists():self.review_window.destroy()
-        self.close_portal_preview();self.portal_preview_key=None
+        self.close_portal_preview();self.portal_preview_key=None;self.catalog_render_pending=None
         self.automation_preferences=(self.capture_enabled.get(),self.hover_enabled.get(),self.auto_save.get())
         self.capture_enabled.set(False);self.hover_enabled.set(False);self.auto_save.set(False)
         self.capture_due=None;self.map_cancel.set();self.map_epoch+=1;self.hover_gate.reset()
@@ -329,15 +333,43 @@ class AvalonPanel:
         self.resize_job=None
         self.canvas.delete('all')
         if self.image is None:
+            self.catalog_render_pending=None
             self.canvas.create_text(12,15,text='Imagem do mapa',anchor='nw',fill='#654421')
             self.canvas.config(scrollregion=(0,0,1,1));self.photo=None
             return
-        if self.reviewing:
+        if self.reviewing or self.actual.get():
+            # Retain the unadorned, full-resolution image for reviewing or
+            # inspecting it; the decorated preview never replaces the original.
+            self.catalog_render_pending=None
             img=self.image
         else:
-            if self.display_source is not self.image:
-                self.display_source=self.image;self.display_image=vision.preview_image(self.image)
-            img=self.display_image
+            key=self.selected;row=self.records.get(key)
+            width=640
+            cache_key=self.card_key(key,row,width) if row else None
+            cached=self.portal_card_cache.get(cache_key)
+            failed=self.catalog_render_failed
+            if cached and cached[0]() is self.image:
+                img=cached[1]
+            elif not row or (failed and failed[0]==cache_key and failed[1]() is self.image):
+                if self.display_source is not self.image:
+                    self.display_source=self.image;self.display_image=vision.preview_image(self.image)
+                img=self.display_image
+            else:
+                self.canvas.create_text(max(1,self.canvas.winfo_width())//2,max(1,self.canvas.winfo_height())//2,
+                                        text='Preparando mapa…',fill='#654421')
+                self.canvas.config(scrollregion=(0,0,1,1));self.photo=None
+                # Render at one stable size; resizing the window only scales
+                # this cached image. A portal hover always has priority.
+                request=(self.sequence,key,self.image,None,cache_key,dict(row),width)
+                active=self.render_active
+                if not (active and active[0]==self.sequence and active[2] is self.image
+                        and active[4]==cache_key):
+                    self.catalog_render_pending=request
+                    # The hover caller will request its own size immediately
+                    # after load_selected(). Otherwise render the catalogue now.
+                    if self.portal_preview_key!=key or not self.floating.get() or not self.portal_context_valid():
+                        self.start_portal_render()
+                return
         viewport=(max(1,self.canvas.winfo_width()),max(1,self.canvas.winfo_height()))
         size,origin,area=vision.fit_layout(img.size,viewport,self.actual.get())
         if size!=img.size:img=img.resize(size,Image.Resampling.LANCZOS)
@@ -356,7 +388,8 @@ class AvalonPanel:
         finally:
             if self.window is not None and self.window.winfo_exists() and self.window.state()!='withdrawn':
                 enabled=self.capture_enabled.get() or self.hover_enabled.get()
-                self.tick_id=self.window.after(45 if enabled else 350,self.tick)
+                delay=45 if enabled else 80 if self.portal_render_busy else 350
+                self.tick_id=self.window.after(delay,self.tick)
 
     def _tick(self):
         enabled=self.capture_enabled.get() or self.hover_enabled.get()
@@ -420,13 +453,18 @@ class AvalonPanel:
                     if self.portal_preview_key==key:
                         self.show_portal_notice(self.records[key]['name'],note)
             elif kind=='portal_render':
-                self.portal_render_busy=False
+                self.portal_render_busy=False;self.render_active=None
                 view,key,source,context,cache_key=seq
                 if result is not None:
                     self.portal_card_cache[cache_key]=(weakref.ref(source),result)
-                    while len(self.portal_card_cache)>4:self.portal_card_cache.pop(next(iter(self.portal_card_cache)))
-                if (view==self.sequence and key==self.portal_preview_key and self.image is source
-                        and context==self.portal_context and self.portal_context_valid()):
+                    while len(self.portal_card_cache)>6:self.portal_card_cache.pop(next(iter(self.portal_card_cache)))
+                valid=(view==self.sequence and key==self.selected and self.image is source and not self.reviewing)
+                if context is None:
+                    if valid and not self.actual.get():
+                        if result is None:self.catalog_render_failed=(cache_key,weakref.ref(source))
+                        self.draw()
+                elif (valid and key==self.portal_preview_key and context==self.portal_context
+                      and self.portal_context_valid()):
                     if result is not None:self.make_portal_popup(image=result)
                     elif error:self.show_portal_notice(self.records[key]['name'],'Não foi possível preparar a prévia.')
                 self.start_portal_render()
@@ -483,6 +521,7 @@ class AvalonPanel:
                 if self.hover_gate.feed(hwnd,cursor,now,not self.busy and self.capture_due is None):
                     self.on_capture(hwnd,True,automatic=True)
             self.last_keys=keys
+        self.start_portal_render()
 
     def apply_portal_reading(self,reading,origin):
         hwnd,cursor,automatic,generation=origin
@@ -585,33 +624,49 @@ class AvalonPanel:
     def show_portal_notice(self,name,notice):
         self.make_portal_popup(name=name,notice=notice)
 
+    @staticmethod
+    def card_key(key,row,width):
+        return (key,width,row.get('tier'),row['name'],portal_art.chest_counts(row))
+
     def display_portal_preview(self,key):
         if (self.portal_preview_key!=key or self.selected!=key or self.reviewing or self.image is None
                 or not self.floating.get() or not self.portal_context_valid()):return
         pos=win.preview_position(self.portal_context[0])
         if not pos:return
         width=pos[2];row=self.records[key];source=self.image
-        cache_key=(key,width,row.get('tier'),row['name'],portal_art.chest_counts(row))
+        cache_key=self.card_key(key,row,width)
         cached=self.portal_card_cache.get(cache_key)
         if cached and cached[0]() is source:
             self.make_portal_popup(image=cached[1]);return
-        # A single raster worker with one latest pending request, no unbounded
-        # queue and no crop/resize work on Tk's event loop.
         self.portal_render_pending=(self.sequence,key,source,self.portal_context,cache_key,dict(row),width)
         self.start_portal_render()
 
     def start_portal_render(self):
-        if self.portal_render_busy or self.portal_render_pending is None:return
-        view,key,source,context,cache_key,row,width=self.portal_render_pending
-        self.portal_render_pending=None
-        if (view!=self.sequence or key!=self.portal_preview_key or context!=self.portal_context
-                or not self.portal_context_valid()):return
-        self.portal_render_busy=True
-        seq=(view,key,source,context,cache_key)
-        def work():
-            try:self.jobs.put(('portal_render',seq,key,portal_art.render_portal_card(source,row,width),None))
-            except Exception as exc:self.jobs.put(('portal_render',seq,key,None,str(exc)))
-        threading.Thread(target=work,daemon=True).start()
+        if self.portal_render_busy:return
+        # At most one pending render per surface, with hovering taking
+        # precedence. Both consumers use exactly the same raster renderer.
+        for field in ('portal_render_pending','catalog_render_pending'):
+            request=getattr(self,field)
+            setattr(self,field,None)
+            if request is None:continue
+            view,key,source,context,cache_key,row,width=request
+            if view!=self.sequence or key!=self.selected or self.image is not source or self.reviewing:continue
+            if context is None:
+                if self.actual.get():continue
+            elif key!=self.portal_preview_key or context!=self.portal_context or not self.portal_context_valid():continue
+            cached=self.portal_card_cache.get(cache_key)
+            if cached and cached[0]() is source:
+                if context is None:self.draw()
+                else:self.make_portal_popup(image=cached[1])
+                continue
+            self.portal_render_busy=True
+            seq=(view,key,source,context,cache_key)
+            self.render_active=seq
+            def work(seq=seq,key=key,source=source,row=row,width=width):
+                try:self.jobs.put(('portal_render',seq,key,portal_art.render_portal_card(source,row,width),None))
+                except Exception as exc:self.jobs.put(('portal_render',seq,key,None,str(exc)))
+            threading.Thread(target=work,daemon=True).start()
+            return
 
     def on_capture(self,hwnd,tooltip,automatic=False):
         if self.busy:return
@@ -954,7 +1009,7 @@ class AvalonPanel:
     def shutdown(self):
         self.map_cancel.set();self.map_epoch+=1
         self.library_cancel.set()
-        self.close_portal_preview()
+        self.close_portal_preview();self.catalog_render_pending=None
         self.ocr_session.close()
         self.ocr_generation+=1
         if self.window is not None:

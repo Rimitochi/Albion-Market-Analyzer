@@ -1,6 +1,7 @@
 """Regressions for hover confirmations and original non-rectangular cards."""
 import os
 import sys
+import time
 import unittest
 from unittest.mock import Mock, patch
 from PIL import Image, ImageDraw
@@ -127,6 +128,53 @@ class PortalPreviewTests(unittest.TestCase):
         self.assertLess(source.width,610)
         card=art.render_portal_card(img,self.row,420)
         self.assertEqual(card.getpixel((3,90))[3],0)
+
+    def test_one_footer_and_open_top_corners(self):
+        source=self.frame()
+        for width in (224,420,640):
+            card=art.render_portal_card(source,self.row,width)
+            self.assertEqual(card.width,width)
+            # No rectangular name panel above the map.
+            self.assertEqual(card.getpixel((width//5,3))[3],0)
+            self.assertEqual(card.getpixel((width*4//5,3))[3],0)
+            # The footer and map centre are opaque.
+            self.assertGreater(card.getpixel((width//2,card.height-9))[3],240)
+            self.assertGreater(card.getpixel((width//2,card.height//2))[3],240)
+
+    @unittest.skipUnless(sys.platform=='win32' or os.getenv('DISPLAY'),'Interface Tk')
+    def test_catalog_uses_shared_card_and_can_restore_original(self):
+        import tkinter as tk
+        from tkinter import ttk
+        from tempfile import TemporaryDirectory
+        from painel_avalon import AvalonPanel
+        with TemporaryDirectory() as folder:
+            root=tk.Tk();panel=AvalonPanel(root,ttk.Frame(root),folder)
+            try:
+                panel.open();panel.capture_enabled.set(False);panel.hover_enabled.set(False)
+                panel.selected='tebitosodoxlum';panel.sequence+=1
+                source=self.frame();panel.image=source
+                panel.draw()
+                cache_key=panel.card_key(panel.selected,self.row,640)
+                deadline=time.monotonic()+8
+                while cache_key not in panel.portal_card_cache and time.monotonic()<deadline:
+                    root.update();panel._tick();time.sleep(.02)
+                self.assertIn(cache_key,panel.portal_card_cache)
+                cached=panel.portal_card_cache[cache_key]
+                self.assertIs(cached[0](),source)
+                self.assertEqual(cached[1].size,art.render_portal_card(source,self.row,640).size)
+                self.assertIsNotNone(panel.photo)
+                # Redimensioning uses the same cached render.
+                panel.draw()
+                self.assertIs(panel.portal_card_cache[cache_key][1],cached[1])
+                self.assertFalse(panel.portal_render_busy)
+                panel.actual.set(True);panel.draw()
+                self.assertEqual((panel.photo.width(),panel.photo.height()),source.size)
+                self.assertIs(panel.image,source)
+                # Returning to the card reuses its cache.
+                panel.actual.set(False);panel.draw()
+                self.assertFalse(panel.portal_render_busy)
+                self.assertIs(panel.portal_card_cache[cache_key][1],cached[1])
+            finally:panel.shutdown();root.destroy()
 
     @unittest.skipUnless(sys.platform=='win32','Janela transparente Windows')
     def test_windows_popup_color_key_and_noactivate(self):
